@@ -1,0 +1,30 @@
+# Devenv
+.devenv*
+devenv.local.nix
+devenv.local.yaml
+
+# direnv
+.direnv
+
+# pre-commit
+.pre-commit-config.yaml
+
+# Python
+__pycache__/
+*.py[codz]
+*$py.class
+*.so
+build/
+dist/
+*.egg-info/
+.venv
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.uv-cache/
+# Environment
+.env
+
+# DSH session artifacts
+.dsh/
+logs/

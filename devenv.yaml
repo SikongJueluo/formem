@@ -1,0 +1,12 @@
+# yaml-language-server: $schema=https://devenv.sh/devenv.schema.json
+inputs:
+  nixpkgs:
+    url: github:cachix/devenv-nixpkgs/rolling
+  nixpkgs-python:
+    url: github:cachix/nixpkgs-python
+  dev-templates:
+    url: github:SikongJueluo/nix-devenv-templates
+    flake: false
+
+imports:
+  - dev-templates/modules/python

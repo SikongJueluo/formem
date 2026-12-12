@@ -1,0 +1,129 @@
+# Loop contract: RawEvent 与 EpisodeCandidate 最小闭环
+
+这是 formem 仓内的第一个闭环，对应 DSH ReMe 集成讨论中的 loop 4。
+
+## Final goal
+
+建立跨 Agent 的长期认知基础设施：记忆在后台自动形成，能够溯源、关联、修正和退出；写入不阻塞执行，处理成本随有价值的信息而非原始事件数增长，原始证据始终支持重新提炼。
+
+## Starting point
+
+- DSH 已完成两项薄职责：召回注入，以及 root agent 每个 turn 结束后向 `POST /ingest_turn` 投递 v1 payload。当前真实 ReMe 对该路径返回 404，DSH 静默降级，不影响会话。
+- v1 payload 为 `{v, session_id, turn, cwd, messages}`；`messages` 只含真实 user 文本与 assistant 的 text 块，不含注入的 `reme-memory` 消息、reasoning、tool-call 或完整 Agent 轨迹。
+- ReMe 已锁定 0.4.2.3，`reme.plugins` entry point、`plugin.yaml`、普通 HTTP job 与原生 `BackgroundJob` 均可用。普通 HTTP job 会等待 job 返回，后台 job 支持异常监督、退避重启与关闭时停止。
+- 现有 ReMe 单元关闭了 `dream_cron`、`resource_watch_loop`、`proactive_refresh_cron`、服务日志以及 web/MCP 暴露面；索引 loop 保留。本循环不得重新打开这些暴露面。
+- formem 当前只有包骨架，没有 entry point、插件 manifest、ingest job 或记忆存储实现。
+
+## Minimum closed loop
+
+- Endpoint: formem 作为 ReMe Python 插件接收现有 v1 `/ingest_turn`，同步、幂等保存不可变 RawEvent，再由可恢复的后台任务为每个有效 turn 形成最多一条可检索的 EpisodeCandidate Markdown。候选带来源、时间、workspace 与“未验证”状态；新会话能够通过现有 ReMe 检索和 DSH 注入召回它。
+- Boundary: 本轮不做消息切分、模型摘要、语义事实/偏好/流程提取、候选晋升、跨记忆语义去重、记忆内容冲突处理、Consolidator/dream、知识图谱、评分退出、管理 UI 或 workspace 隔离策略；不采集工具与推理轨迹，不增加 DSH 离线重试，不修改 DSH v1 协议和插件行为，不向 ReMe/formem 配置任何 LLM key。
+
+## Principle and decisions
+
+### 1. 证据与可检索记忆分离
+
+- **RawEvent** 是原始证据：按 `session_id + turn` 派生稳定 `event_id`，保存完整 v1 payload、`schema_version` 与 `received_at`。证据位于 ReMe 检索索引之外，不参与 `/search`，不得被后续提炼原地改写。
+- RawEvent 的持久化同时构成待处理依据；处理游标或候选映射单独保存，不通过修改原始证据来记录处理状态。重启后扫描尚未形成候选的事件并继续处理，不依赖纯内存队列。
+- **EpisodeCandidate** 是 RawEvent 的可检索投影：本轮不提炼，正文按 `messages` 原顺序呈现 user/assistant 文本，并明确标注“候选、未验证”。它不是稳定事实，也不需要人工审核后才可检索。
+- RawEvent 与候选分开保存是有意的证据冗余：以后可以更换分割或提炼算法并重放，而不污染证据或重新积累对话。
+
+### 2. 接收与形成是异步两个阶段
+
+最小外部契约保持为：
+
+```text
+POST /ingest_turn
+{
+  "v": 1,
+  "session_id": "…",
+  "turn": 12,
+  "cwd": "/home/…/Projects/foo",
+  "messages": [
+    {"role": "user", "text": "…"},
+    {"role": "assistant", "text": "…"}
+  ]
+}
+```
+
+证据原子落盘成功后返回：
+
+```json
+{
+  "success": true,
+  "answer": {
+    "event_id": "<session_id>:<turn>",
+    "status": "accepted"
+  }
+}
+```
+
+- `accepted` 只表示 RawEvent 已可靠保存，**不表示候选已形成或索引已可召回**。HTTP 路径不得等待候选形成或索引完成。
+- 相同 `event_id`、相同 payload 重复投递时幂等返回同一结果，最终只有一份 RawEvent 和一条候选；相同 `event_id` 携带不同 payload 时必须报错，不得覆盖原证据。
+- 原生后台 job 负责候选形成与异常重试。候选写出也必须幂等，异常发生在接收之后时，无需 DSH 重投即可在重启或后续处理中补齐。
+
+### 3. EpisodeCandidate 的稳定数据形状
+
+候选使用带 frontmatter 的 Markdown，至少包含：
+
+```yaml
+kind: episode
+status: candidate
+occurred_at: ...
+workspace: ...
+evidence_event_id: ...
+schema_version: 1
+```
+
+- `workspace` 来自 v1 `cwd`，本轮只记录元数据，不改变现有检索的 workspace 行为。
+- v1 没有事件时间戳，`occurred_at` 本轮由 ReMe 接收时间填充，不伪造更精确的发生时间，也不为此扩展 DSH 协议。
+- 正文保留该 turn 的真实 user/assistant 文本与“未验证”标记；`evidence_event_id` 必须能反查内容一致的 RawEvent。
+- 每个有效事件最多形成一条候选；空或无效请求不能生成候选。除传输层已有的保护性截断外，本轮不增加语义筛选或内容切分。
+
+### 4. ReMe 插件与部署边界
+
+- formem 通过 `reme.plugins` entry point 与包内 `plugin.yaml` 注册一个 `/ingest_turn` HTTP job 和一个原生后台形成 job，不另起 HTTP 服务。
+- nix 将 formem 与 `reme-ai[core]` 0.4.2.3 安装进同一运行环境，并在真实服务配置中以 `plugins: ["formem"]` 启用；不能用测试进程直接 import 插件替代真实装载验收。
+- DSH 保持现状：插件未安装时 `/ingest_turn` 的 404 只产生 debug；安装后仍 fire-and-forget。现有召回、预算、降级和 `source.kind=reme-memory` 注入逻辑不改。
+- ReMe/formem 全程不配置或调用 LLM；已有模型类写回 job、服务日志和 web/MCP 开关保持关闭。
+
+## Acceptance
+
+- Automated:
+  - Command（formem 仓）：`uv run pytest`；`uv run ruff check .`；`uv run pyright src tests`；`uv run python scripts/accept-episode-recall.py`。
+  - Command（nixos 仓）：`nix build -o /tmp/reme-formem-result .#reme`；`nix eval --json .#nixosConfigurations.Minisforum.config.home-manager.users.sikongjueluo.systemd.user.services.reme.Service`；用单元同款命令行启动隔离探针完成插件装载与恢复测试。
+  - Command（dsh-extensions 仓）：`pnpm typecheck`；`npx oxlint`；`node scripts/reme-ingest-accept.mjs`；`node scripts/reme-accept.mjs`（完整读侧回归，含真实 headless 召回）。
+  - Cases:
+    - **真实插件装载**：nix 产物中 formem 与 ReMe 0.4.2.3 同环境，`reme.plugins` 能发现 formem；探针及部署后的真实服务均加载插件，合法 `/ingest_turn` 返回上述 `accepted`，不再是 404；既有索引 loop 保持启用，模型类 job 与 web/MCP 面保持关闭。
+    - **接收不等形成**：用受控阻塞暂停候选形成，投递合法 v1 请求；候选尚未形成时请求已经返回 `accepted`，且磁盘上的 RawEvent 与请求 payload 完整一致。
+    - **重复与冲突**：同一事件同 payload 连续投递两次，返回同一 `event_id`，最终恰好一份 RawEvent、一条候选；后台重复处理仍只有一条候选；同 id 不同 payload 被拒绝且原证据不变。
+    - **重启恢复**：构造已接收但未形成候选的 RawEvent，重启隔离 ReMe 探针；不重新投递，后台任务最终补成同一条候选，重复恢复不增加文件。
+    - **证据隔离与溯源**：候选 frontmatter 字段齐全，正文含 user/assistant 原文与“未验证”标记；`evidence_event_id` 能定位完全一致的 RawEvent；`/search` 只命中候选 Markdown，不命中 RawEvent。
+    - **真实两轮召回**：第一轮用真实 DSH headless 对话写入唯一 label 与 token；轮询候选和 `/search` 直到就绪后，开启第二个全新会话，prompt 只含 label、绝不含 token；第二轮必须答出 token，且会话日志存在包含该 token 的 `source.kind=reme-memory` 注入，候选来源指向第一轮事件。
+    - **零模型与失败降级**：ReMe/formem 进程在无 LLM key 的环境完成证据接收、候选形成与检索；真实 DSH headless 使用宿主已有模型配置，且不向 ReMe 传递模型凭据。候选形成失败时 RawEvent 仍可恢复、DSH 会话无错误外泄；formem 未启用时维持现有 404 静默降级；现有读侧和 stub ingest 验收全部继续通过。
+    - **索引延迟**：记录从 `accepted` 到 `/search` 首次命中候选的实测耗时，探针与真实服务各至少一次，并将数值和测量方式回填到本项；实现前不设未经验证的性能阈值，轮询超时只作为防挂死保护。
+- Default behaviour: nix 部署后 formem 默认随 ReMe 启用，DSH 无需新增配置或 LLM key；每轮先确认证据接收，候选随后最终一致地可检索，不保证下一条即时消息已经能召回。候选默认带“未验证”标记；RawEvent 默认不可检索；后台失败保留证据并恢复，插件缺失或不可达不影响 DSH 会话。没有新增 UI 或人工操作入口。
+
+## Key path
+
+1. 在 formem 先锁定 RawEvent、候选 schema、幂等与原子写入测试，再实现 ReMe entry point、HTTP ingest job 和原生后台形成 job；运行 Python 质量检查及隔离探针的异步、冲突、恢复和证据隔离测试。
+2. 在 nixos 仓把 formem 加入 ReMe 运行环境并启用插件，保持现有服务安全开关不变；构建产物并用单元同款命令行完成探针验收。真实部署仍按宿主边界由用户执行 `nh os switch`，agent 随后运行真实服务验收与 `accept-episode-recall.py`，不把部署步骤计作人工验收。
+3. 回归 DSH 现有 ingest 与完整读侧验收，运行两仓约定的 typecheck/lint；实测索引延迟并立即回填本合同。
+4. Independent review: 实现与自动化验收通过后，启动未参与实现的独立子代理，按本合同评审 formem、nixos 及任何验收脚本改动；记录精确的 change/commit id 并冻结被评层。阻塞问题修复后重审，最多 3 轮；超过仍未收敛则停止并报告，不强行继续。
+5. Hand off to the loop review: 独立评审通过后，将实测结果与评审轨迹追加到本页，主动进入 `loop-iterate`，再讨论下一轮的消息分割、语义提炼与候选晋升。
+
+## 实测：索引形成延迟（2026-12-14）
+
+测量方式：隔离 ReMe 探针（`.venv/bin/reme start` 加载真实插件，端口 2433，workspace
+独立于真实用户记忆），`uv run python scripts/accept-episode-recall.py` 在 v1 请求返回
+`accepted` 后，以 0.2s 轮询磁盘上的 RawEvent 与候选文件、并轮询 `/search` 首次命中
+候选 chunk；三个数值分别对应 `accepted → 候选文件出现`、`候选文件 → /search 首次命中`、
+`accepted → /search 首次命中`。headless 模式的两轮由真实 DSH headless 完成，第一轮
+写入唯一 label 与 token，第二轮 prompt 只含 label，`source.kind=reme-memory` 注入命中
+token。
+
+- headless（真实 DSH 两轮）：形成 0.694s，索引 4.031s，总计 4.725s。
+- synthetic（单条合成 v1 payload）：形成 1.021s，索引 5.721s，总计 6.742s。
+
+索引延迟主要由 ReMe 现有 `index_update_loop` 的 watcher 去抖（`debounce=5000ms`）决定，
+候选形成由 1s 轮询决定；不新增产品阈值，真实部署后的数值在部署验收时补充。

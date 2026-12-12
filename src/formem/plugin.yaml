@@ -1,0 +1,22 @@
+# formem ReMe plugin manifest.
+#
+# Two backends: the `ingest_turn` HTTP job accepts the DSH v1 payload and
+# persists RawEvent evidence; `episode_formation` is the background job that
+# projects pending evidence into searchable EpisodeCandidate notes.
+backends:
+  ingest_turn: formem.jobs:IngestTurnJob
+  episode_formation: formem.jobs:EpisodeFormationJob
+
+application_defaults:
+  jobs:
+    ingest_turn:
+      backend: ingest_turn
+      description: "Accept one DSH v1 /ingest_turn payload and persist its RawEvent evidence."
+      enabled: true
+      enable_serve: true
+    episode_formation:
+      backend: episode_formation
+      description: "Form one EpisodeCandidate Markdown per stored RawEvent."
+      enabled: true
+      enable_serve: false
+      poll_interval: 1.0

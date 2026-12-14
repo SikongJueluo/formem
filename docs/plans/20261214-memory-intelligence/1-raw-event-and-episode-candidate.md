@@ -132,3 +132,34 @@ HTTP 返回 `accepted` 后立即记单调时钟，以 0.2s 轮询候选文件出
 
 脚本默认在结束时删除本次 run 写入的证据与候选，并轮询确认磁盘与索引都清空（`--keep-artifacts`
 可保留），真实服务验收不会留下测试记忆。
+
+## 验收与独立评审记录（2026-12-14）
+
+### 自动化验收
+
+- formem：`uv run pytest` 59 passed；`uv run ruff check .` 无问题；`uv run pyright src tests scripts` 0 错误。
+- nix：`nix build .#reme` 成功；`nix eval` 的 reme Service.ExecStart 含 `config=/nix/store/…-reme-formem.yaml`；
+  产物 venv 内 reme 0.4.2.3 + formem 0.1.0 + `reme.plugins` entry point formem；单元同款命令行的隔离探针
+  完成插件装载、异步接收、重复/冲突、重启恢复与两轮 headless 召回。
+- DSH：`pnpm typecheck`、`node scripts/reme-ingest-accept.mjs`、`node scripts/reme-accept.mjs` 通过；
+  `npx oxlint` 在 dsh-extensions 报 6 个既有错误，本轮未修改该仓，属基线问题。
+- 真实服务 2333（`~/.reme`）：延迟见上节；两轮 headless 召回通过（第二轮 prompt 只含 label 仍答出 token，
+  会话日志注入 body 同时含 token 与候选相对路径）；cleanup 删除两轮事件并确认磁盘与索引清空。
+- 部署后真实 DSH 会话已持续产生证据与候选（验收时 9 evidence / 9 candidates）；首次部署的旧命名
+  （UTC 日期 + 12 hex）与新命名并存产生的 4 个重复候选，已按 `evidence_event_id` 清理，证据未动。
+
+### 独立评审轨迹（未参与实现的子代理，只读评审）
+
+- Round 1（formem `1c1c93a5` / nixos `3a738c1c`）：rework。阻塞项：后台扫描阻塞事件循环、证据发布
+  竞态与持久性边界、坏文件阻塞全部事件、延迟口径不符、验收脚本污染真实记忆且 frontmatter 解析脆弱。
+- 修复层 formem `4b110ba7` / nixos `1e6e8528`：独占原子创建 + 目录 fsync、formation 移入 worker 线程、
+  逐文件隔离、单调时钟权威口径、`/app_config` preflight、按行 frontmatter、结束后清理测试记忆。
+- Round 2（formem `4b110ba7` / nixos `1e6e8528`）：rework。阻塞项：cleanup 通配符判定恒真、seed
+  轮询使用静态快照、晚到 ingest 的清理竞态。
+- 修复层 formem `fb307099`：候选相对路径集合判定、轮询时重读证据、20s 有界晚到清理与二次删除、
+  `files_clean` 与 `search_index_clean` 独立验证。
+- Round 3（formem `fb307099` / nixos `e95bda3e`）：rework。阻塞项：cleanup 失败只写 summary 不让
+  验收失败，且 `files_gone` 未覆盖证据文件。
+- 最终修复层：cleanup 失败改为 `check` 失败退出，`files_gone` 同时检查证据与候选，`expected_events`
+  作为失败条件。**按合同「最多 3 轮，未收敛则停止并报告」，第 3 轮仍未收敛，评审到此停止；最后这个
+  修复未再经独立复审，只做了命令级验证（正常 run exit 0 且 cleanup 两项均为 true），由用户决定是否接受。**

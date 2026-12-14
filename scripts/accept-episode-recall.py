@@ -440,6 +440,7 @@ def cleanup_artifacts(
     store = EventStore.from_workspace(workspace, metadata_dir)
     removed: list[str] = []
     removed_candidates: set[Path] = set()
+    removed_evidence: set[Path] = set()
     deadline = time.monotonic() + CLEANUP_TIMEOUT_SECONDS
     while time.monotonic() < deadline:
         still_present = False
@@ -452,10 +453,12 @@ def cleanup_artifacts(
             except ValueError:
                 continue
             candidate = workspace / candidate_relative_path(event, daily_dir, timezone_name)
-            store.path_for(event.event_id).unlink(missing_ok=True)
+            evidence_path = store.path_for(event.event_id)
+            evidence_path.unlink(missing_ok=True)
             candidate.unlink(missing_ok=True)
             removed.append(event.event_id)
             removed_candidates.add(candidate)
+            removed_evidence.add(evidence_path)
         if len(removed) >= expected_events and not still_present:
             break
         time.sleep(0.5)
@@ -466,7 +469,7 @@ def cleanup_artifacts(
         candidate.unlink(missing_ok=True)
 
     def files_gone() -> bool:
-        return not any(candidate.exists() for candidate in removed_candidates)
+        return not any(path.exists() for path in removed_candidates | removed_evidence)
 
     def index_gone() -> bool:
         hits = search_hits(endpoint, markers[1])
@@ -598,7 +601,14 @@ def main(argv: list[str]) -> int:
         if not options.keep_artifacts:
             print("  --  removing the artifacts this run created")
             expected_events = 1 if options.skip_llm else 2
-            summary["cleanup"] = cleanup_artifacts(endpoint, workspace, config, (token, label), expected_events)
+            cleanup = cleanup_artifacts(endpoint, workspace, config, (token, label), expected_events)
+            summary["cleanup"] = cleanup
+            check(cleanup["files_clean"], "acceptance artifacts were removed from disk")
+            check(cleanup["search_index_clean"], "acceptance candidates left the search index")
+            check(
+                len(cleanup["removed_event_ids"]) >= expected_events,
+                f"every acceptance turn's evidence was removed ({expected_events} expected)",
+            )
 
     if options.skip_llm:
         print("[3/5] recall turns skipped (--skip-llm)")

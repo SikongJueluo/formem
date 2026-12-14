@@ -27,10 +27,17 @@ def _event(ingest_payload: IngestPayload, *, received_at: datetime | None = None
 
 def test_candidate_path_is_deterministic_and_date_partitioned(ingest_payload: IngestPayload) -> None:
     event = _event(ingest_payload, received_at=datetime(2026, 12, 14, 6, 5, 4, tzinfo=UTC))
-    digest = hashlib.sha256(b"session-1:7").hexdigest()[:12]
+    digest = hashlib.sha256(b"session-1:7").hexdigest()[:16]
 
     assert candidate_relative_path(event, "daily") == f"daily/2026-12-14/episode-{digest}.md"
     assert candidate_relative_path(event, "daily") == candidate_relative_path(event, "daily")
+
+
+def test_candidate_day_follows_the_application_timezone(ingest_payload: IngestPayload) -> None:
+    event = _event(ingest_payload, received_at=datetime(2026, 12, 13, 18, 30, tzinfo=UTC))
+
+    assert candidate_relative_path(event, "daily", "Asia/Shanghai").startswith("daily/2026-12-14/")
+    assert candidate_relative_path(event, "daily").startswith("daily/2026-12-13/")
 
 
 def test_render_candidate_carries_provenance_and_original_text(ingest_payload: IngestPayload) -> None:

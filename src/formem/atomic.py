@@ -1,4 +1,4 @@
-"""Crash-safe file writes for evidence and candidates."""
+"""Crash-safe, non-overwriting file publishing."""
 
 from __future__ import annotations
 
@@ -7,16 +7,38 @@ import tempfile
 from pathlib import Path
 
 
-def write_atomic(path: Path, content: str) -> None:
-    """Write ``content`` to ``path`` so readers never observe a partial file."""
+def create_atomic(path: Path, content: str) -> bool:
+    """Publish ``content`` at ``path`` unless it already exists.
+
+    The temporary file is fully written and fsynced before ``link(2)`` publishes
+    it, so readers never observe a partial file and two writers can never both
+    create (or replace) the same path. Returns ``True`` when this call created
+    the file, ``False`` when it already existed.
+    """
     path.parent.mkdir(parents=True, exist_ok=True)
     handle, temporary = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=path.parent)
+    published = False
     try:
         with os.fdopen(handle, "w", encoding="utf-8") as stream:
             stream.write(content)
             stream.flush()
             os.fsync(stream.fileno())
-        os.replace(temporary, path)
-    except BaseException:
+        try:
+            os.link(temporary, path)
+        except FileExistsError:
+            return False
+        published = True
+        return True
+    finally:
         Path(temporary).unlink(missing_ok=True)
-        raise
+        if published:
+            _fsync_directory(path.parent)
+
+
+def _fsync_directory(directory: Path) -> None:
+    """Make the new directory entry durable across a crash."""
+    descriptor = os.open(directory, os.O_RDONLY)
+    try:
+        os.fsync(descriptor)
+    finally:
+        os.close(descriptor)

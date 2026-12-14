@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import threading
 from collections.abc import Callable
 from datetime import UTC, datetime
 from pathlib import Path
@@ -91,6 +92,40 @@ def test_conflicting_redelivery_is_rejected_and_original_evidence_is_untouched(
     assert store.scan().events[0].messages[0].text == original.messages[0].text
 
 
+def test_concurrent_conflicting_writers_cannot_replace_evidence(
+    app_context: ApplicationContext,
+    ingest_payload: IngestPayload,
+) -> None:
+    store = _store(app_context)
+    first = RawEvent.from_request(ingest_payload(cwd="/work/a"))
+    second = RawEvent.from_request(ingest_payload(cwd="/work/b"))
+    barrier = threading.Barrier(2)
+    outcomes: list[object] = []
+    lock = threading.Lock()
+
+    def save(event: RawEvent) -> None:
+        barrier.wait(timeout=5)
+        try:
+            outcome: object = store.save(event)
+        except EventConflictError as error:
+            outcome = error
+        with lock:
+            outcomes.append(outcome)
+
+    threads = [threading.Thread(target=save, args=(event,)) for event in (first, second)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(timeout=5)
+
+    assert outcomes.count(True) == 1
+    assert sum(isinstance(outcome, EventConflictError) for outcome in outcomes) == 1
+    stored = store.scan().events
+    assert len(stored) == 1
+    winner = first if outcomes[0] is True else second
+    assert stored[0].cwd == winner.cwd
+
+
 def test_scan_orders_by_receipt_and_reports_unreadable_files(
     app_context: ApplicationContext,
     ingest_payload: IngestPayload,
@@ -106,14 +141,31 @@ def test_scan_orders_by_receipt_and_reports_unreadable_files(
     )
     store.save(later)
     store.save(earlier)
-    corrupt = store.root / "corrupt.json"
-    corrupt.write_text("{not json", encoding="utf-8")
+    corrupt_json = store.root / "corrupt.json"
+    corrupt_json.write_text("{not json", encoding="utf-8")
+    (store.root / "not-utf8.json").write_bytes(b"\\xff\\xfe\\x00")
+    invalid_role = store.root / "invalid-role.json"
+    invalid_role.write_text(
+        json.dumps(
+            {
+                "schema_version": 1,
+                "event_id": "session-1:9",
+                "received_at": "2026-12-14T09:00:00+00:00",
+                "request": {"v": 1, "session_id": "session-1", "turn": 9, "messages": [{"role": ["user"]}]},
+            },
+        ),
+        encoding="utf-8",
+    )
 
     result = store.scan()
 
     assert [event.turn for event in result.events] == [1, 2]
-    assert [invalid.path for invalid in result.invalid] == [corrupt]
-    assert result.invalid[0].reason
+    assert {invalid.path.name for invalid in result.invalid} == {
+        "corrupt.json",
+        "not-utf8.json",
+        "invalid-role.json",
+    }
+    assert all(invalid.reason for invalid in result.invalid)
 
 
 def test_scan_of_missing_evidence_directory_is_empty(tmp_path: Path) -> None:

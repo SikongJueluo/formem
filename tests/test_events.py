@@ -87,6 +87,14 @@ def test_envelope_extras_are_not_evidence(ingest_payload: IngestPayload) -> None
             lambda p: p.update(messages=[{"role": "assistant", "text": "only assistant"}]),
             id="no-user-text",
         ),
+        pytest.param(
+            lambda p: p.update(messages=[{"role": "user", "text": "\n\t "}]),
+            id="blank-text",
+        ),
+        pytest.param(
+            lambda p: p.update(messages=[{"role": ["user"], "text": "x"}]),
+            id="unhashable-role",
+        ),
         pytest.param(lambda p: p.update(cwd=""), id="empty-cwd"),
         pytest.param(lambda p: p.update(cwd=3), id="non-string-cwd"),
     ],

@@ -15,7 +15,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
-from .atomic import write_atomic
+from .atomic import create_atomic
 
 RAW_EVENT_SCHEMA_VERSION = 1
 INGEST_PROTOCOL_VERSION = 1
@@ -163,17 +163,19 @@ class EventStore:
     def save(self, event: RawEvent) -> bool:
         """Persist evidence; return True when new, False when already stored identically.
 
-        Raises :class:`EventConflictError` when the event id already holds a
-        different payload; the original file is left untouched.
+        The first writer wins: publishing is an exclusive atomic create, so a
+        concurrent writer never overwrites evidence. Raises
+        :class:`EventConflictError` when the event id already holds a different
+        payload; the original file is left untouched.
         """
         path = self.path_for(event.event_id)
-        if path.exists():
-            stored = RawEvent.from_record(_read_record(path))
-            if stored.request_payload() == event.request_payload():
-                return False
-            raise EventConflictError(f"event {event.event_id} already has different evidence")
-        write_atomic(path, json.dumps(event.to_record(), ensure_ascii=False, indent=2) + "\n")
-        return True
+        record = json.dumps(event.to_record(), ensure_ascii=False, indent=2) + "\n"
+        if create_atomic(path, record):
+            return True
+        stored = RawEvent.from_record(_read_record(path))
+        if stored.request_payload() == event.request_payload():
+            return False
+        raise EventConflictError(f"event {event.event_id} already has different evidence")
 
     def scan(self) -> ScanResult:
         """Read every stored event, oldest receipt first, reporting unreadable files."""
@@ -183,8 +185,8 @@ class EventStore:
             for path in sorted(self.root.glob("*.json")):
                 try:
                     events.append(RawEvent.from_record(_read_record(path)))
-                except (InvalidIngestPayload, json.JSONDecodeError, OSError) as error:
-                    invalid.append(InvalidRawEvent(path=path, reason=str(error)))
+                except Exception as error:  # noqa: BLE001 - one bad file must not hide the rest
+                    invalid.append(InvalidRawEvent(path=path, reason=f"{type(error).__name__}: {error}"))
         events.sort(key=lambda event: event.received_at)
         return ScanResult(events=tuple(events), invalid=tuple(invalid))
 
@@ -204,12 +206,12 @@ def _parse_messages(value: Any) -> tuple[Message, ...]:
         if not isinstance(item, Mapping):
             raise InvalidIngestPayload("'messages' entries must be objects")
         role = item.get("role")
-        if role not in _ROLES:
+        if not isinstance(role, str) or role not in _ROLES:
             raise InvalidIngestPayload("'messages' entries must have role 'user' or 'assistant'")
-        text = item.get("text")
-        if not isinstance(text, str) or text == "":
-            raise InvalidIngestPayload("'messages' entries must have non-empty text")
-        messages.append(Message(role=str(role), text=text))
+        message_text = item.get("text")
+        if not isinstance(message_text, str) or not message_text.strip():
+            raise InvalidIngestPayload("'messages' entries must have non-blank text")
+        messages.append(Message(role=role, text=message_text))
     if not any(message.role == "user" for message in messages):
         raise InvalidIngestPayload("'messages' must contain at least one user message")
     return tuple(messages)

@@ -1,8 +1,8 @@
 """Projection layer: one RawEvent rendered as a searchable EpisodeCandidate.
 
 The candidate is an unverified, deliberately dumb projection: the turn's texts
-in their original order with an explicit warning. It is written atomically and
-never overwritten, so repeated formation stays idempotent.
+in their original order with an explicit warning. It is published once with an
+exclusive atomic create, so repeated formation stays idempotent.
 """
 
 from __future__ import annotations
@@ -10,10 +10,11 @@ from __future__ import annotations
 import hashlib
 from datetime import UTC
 from pathlib import Path
+from zoneinfo import ZoneInfo
 
 import yaml
 
-from .atomic import write_atomic
+from .atomic import create_atomic
 from .events import RawEvent
 
 CANDIDATE_SCHEMA_VERSION = 1
@@ -22,17 +23,22 @@ _ROLE_LABELS = {"user": "用户", "assistant": "助手"}
 _DESCRIPTION_LIMIT = 160
 
 
-def candidate_relative_path(event: RawEvent, daily_dir: str) -> str:
-    """Stable workspace-relative candidate path under the indexed daily directory."""
-    day = event.received_at.astimezone(UTC).date().isoformat()
-    digest = hashlib.sha256(event.event_id.encode("utf-8")).hexdigest()[:12]
+def candidate_relative_path(event: RawEvent, daily_dir: str, timezone_name: str | None = None) -> str:
+    """Stable workspace-relative candidate path under the indexed daily directory.
+
+    The day partition follows the ReMe application timezone (like its own daily
+    notes) so candidates stay alongside the day a reader would browse.
+    """
+    tzinfo = ZoneInfo(timezone_name) if timezone_name else UTC
+    day = event.received_at.astimezone(tzinfo).date().isoformat()
+    digest = hashlib.sha256(event.event_id.encode("utf-8")).hexdigest()[:16]
     return f"{daily_dir.strip('/')}/{day}/episode-{digest}.md"
 
 
 def render_candidate(event: RawEvent) -> str:
     """Render one candidate Markdown document."""
     front_matter = {
-        "name": f"Episode {event.session_id[:8]} turn {event.turn}",
+        "name": f"Episode {event.session_id} turn {event.turn}",
         "description": _describe(event),
         "kind": "episode",
         "status": "candidate",
@@ -50,11 +56,8 @@ def render_candidate(event: RawEvent) -> str:
 
 
 def write_candidate(path: Path, content: str) -> bool:
-    """Write the candidate once; return False when a candidate is already present."""
-    if path.exists():
-        return False
-    write_atomic(path, content)
-    return True
+    """Publish the candidate once; return False when a candidate already exists."""
+    return create_atomic(path, content)
 
 
 def _describe(event: RawEvent) -> str:

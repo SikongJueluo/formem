@@ -31,9 +31,8 @@ class IngestTurnJob(BaseJob):
             self.logger.warning(f"[{self.name}] rejected ingest payload: {error}")
             return Response(success=False, answer=f"invalid ingest payload: {error}")
 
-        store = self._event_store()
         try:
-            created = store.save(event)
+            created = self._event_store().save(event)
         except EventConflictError as error:
             self.logger.warning(f"[{self.name}] rejected conflicting evidence: {error}")
             return Response(success=False, answer=str(error))
@@ -56,9 +55,10 @@ class IngestTurnJob(BaseJob):
 class EpisodeFormationJob(BackgroundJob):
     """Background loop: form at most one EpisodeCandidate per stored RawEvent.
 
-    Every stored event is retried until its candidate file exists; failures
-    leave the evidence intact and are retried by the native supervisor or the
-    next poll, including after a service restart.
+    Everything that touches disk runs in a worker thread, so evidence intake and
+    the HTTP endpoints never wait behind evidence scanning or candidate writes.
+    A file that cannot be written is retried on the next poll while the rest of
+    the evidence keeps forming; the evidence itself is never modified.
     """
 
     def __init__(self, poll_interval: float = DEFAULT_POLL_INTERVAL_SECONDS, **kwargs: Any) -> None:
@@ -74,18 +74,18 @@ class EpisodeFormationJob(BackgroundJob):
             raise TypeError("episode formation requires the asyncio background supervisor")
         formed = 0
         while not stop_event.is_set():
-            formed += await self._form_pending()
+            formed += await asyncio.to_thread(self._form_pending)
             try:
                 await asyncio.wait_for(stop_event.wait(), timeout=self.poll_interval)
             except TimeoutError:
                 continue
         return Response(answer={"formed": formed})
 
-    async def _form_pending(self) -> int:
+    def _form_pending(self) -> int:
         """Form every candidate that is still missing; return how many were written."""
         config = self._app_config()
-        store = EventStore.from_workspace(config.workspace_dir, config.metadata_dir)
         workspace = Path(config.workspace_dir)
+        store = EventStore.from_workspace(workspace, config.metadata_dir)
         scan = store.scan()
         for invalid in scan.invalid:
             if invalid.path not in self._reported_invalid:
@@ -93,8 +93,15 @@ class EpisodeFormationJob(BackgroundJob):
                 self.logger.error(f"[{self.name}] skipping unreadable raw event {invalid.path}: {invalid.reason}")
         formed = 0
         for event in scan.events:
-            target = workspace / candidate_relative_path(event, config.daily_dir)
-            if not write_candidate(target, render_candidate(event)):
+            target = workspace / candidate_relative_path(event, config.daily_dir, config.timezone)
+            if target.exists():
+                continue
+            try:
+                written = write_candidate(target, render_candidate(event))
+            except OSError as error:
+                self.logger.error(f"[{self.name}] candidate write failed path={target}: {error}")
+                continue
+            if not written:
                 continue
             formed += 1
             lag = (datetime.now(UTC) - event.received_at).total_seconds()

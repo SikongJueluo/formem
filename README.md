@@ -49,8 +49,23 @@ uv run python scripts/accept-episode-recall.py \
   --endpoint http://127.0.0.1:2433 --workspace /tmp/reme-probe/workspace --skip-llm
 ```
 
+- 脚本先用 `/app_config` 核对服务 workspace、`plugins` 与服务端 job 开关，避免把测试打到错误的实例上。
+- `--skip-llm` 是延迟口径的权威模式：`accepted_to_index_s` 从 HTTP 返回 `accepted` 起算到
+  `/search` 首次命中候选；headless 模式观察不到 HTTP 返回时刻，字段名带 `seed_received_` 前缀，
+  从插件记录的接收时间起算，两种口径不混用。
+- 默认在结束时删除本次写入的证据与候选并等待索引移除（`--keep-artifacts` 保留），
+  真实服务验收不会留下测试记忆。
+
 ## 部署
 
 formem 通过 `reme.plugins` entry point 与包内 `plugin.yaml` 装载，不另起 HTTP 服务。
 运行环境需要同时安装 formem 与 `reme-ai[core]==0.4.2.3`，并在 ReMe 配置里启用
 `plugins: ["formem"]`（nix 侧由 `pkgs/reme` 与 `home/ai/reme.nix` 完成）。
+
+## 已知限制
+
+- 单个 turn 很长时，ReMe 的 markdown chunker 会按大小切块，DSH 每命中又只保留 640 字符：
+  label 与 token 仍可能被拆到两个 chunk 或落在注入截断之外。本轮不做语义切分或截断策略调整，
+  长对话的完整召回留给后续 loop。
+- 候选形成是最终一致的：Evidence 先落盘，候选在下一轮后台轮询（默认 1s）里出现，索引再由
+  ReMe 现有 watcher 的去抖窗口（5s）决定，所以刚结束的 turn 不保证下一条消息就能召回。

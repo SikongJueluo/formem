@@ -114,16 +114,21 @@ schema_version: 1
 
 ## 实测：索引形成延迟（2026-12-14）
 
-测量方式：隔离 ReMe 探针（`.venv/bin/reme start` 加载真实插件，端口 2433，workspace
-独立于真实用户记忆），`uv run python scripts/accept-episode-recall.py` 在 v1 请求返回
-`accepted` 后，以 0.2s 轮询磁盘上的 RawEvent 与候选文件、并轮询 `/search` 首次命中
-候选 chunk；三个数值分别对应 `accepted → 候选文件出现`、`候选文件 → /search 首次命中`、
-`accepted → /search 首次命中`。headless 模式的两轮由真实 DSH headless 完成，第一轮
-写入唯一 label 与 token，第二轮 prompt 只含 label，`source.kind=reme-memory` 注入命中
-token。
+测量方式：`uv run python scripts/accept-episode-recall.py --skip-llm` 是权威口径。脚本在
+HTTP 返回 `accepted` 后立即记单调时钟，以 0.2s 轮询候选文件出现与 `/search` 首次命中，
+三个数值分别是 `accepted → 候选文件出现`、`候选文件 → /search 首次命中`、
+`accepted → /search 首次命中`。headless 模式观察不到 HTTP 返回时刻，其数值从插件记录的
+接收时间起算并带 `seed_received_` 前缀，不与权威口径混用。索引延迟主要由 ReMe 现有
+`index_update_loop` 的 watcher 去抖（`debounce=5000ms`）决定，候选出现由 1s 轮询决定；
+不设产品阈值，只作为防挂死保护。
 
-- headless（真实 DSH 两轮）：形成 0.694s，索引 4.031s，总计 4.725s。
-- synthetic（单条合成 v1 payload）：形成 1.021s，索引 5.721s，总计 6.742s。
+- 开发环境探针（2433，editable 插件代码，隔离 workspace）：0.201s / 2.808s / 3.008s。
+- nix 产物探针（2443，`nix build .#reme` 的 venv、单元同款命令行仅改端口/workspace/日志，
+  隔离 workspace）：0.401s / 1.115s / 1.516s。
+- 真实服务（2333，`nh os switch` 部署，`~/.reme`）：0.802s / 2.830s / 3.632s。
+- headless 端到端（nix 产物探针，两轮真实 DSH）：`seed_received → 候选` 0.693s、
+  `seed_received → 可检索` 2.624s；第二轮新会话 prompt 只含 label，回答出 token，会话日志存在
+  含 token 与候选路径的 `source.kind=reme-memory` 注入。
 
-索引延迟主要由 ReMe 现有 `index_update_loop` 的 watcher 去抖（`debounce=5000ms`）决定，
-候选形成由 1s 轮询决定；不新增产品阈值，真实部署后的数值在部署验收时补充。
+脚本默认在结束时删除本次 run 写入的证据与候选，并轮询确认磁盘与索引都清空（`--keep-artifacts`
+可保留），真实服务验收不会留下测试记忆。

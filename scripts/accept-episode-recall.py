@@ -49,7 +49,7 @@ LLM_TIMEOUT_SECONDS = 300
 WAIT_TIMEOUT_SECONDS = 90
 SEARCH_POLL_SECONDS = 0.2
 SEARCH_SETTLE_TIMEOUT_SECONDS = 20
-CANDIDATE_GLOB = "episode-*.md"
+CLEANUP_TIMEOUT_SECONDS = 20
 
 
 class AcceptanceError(RuntimeError):
@@ -425,37 +425,69 @@ def cleanup_artifacts(
     endpoint: str,
     workspace: Path,
     config: dict[str, Any],
-    markers: tuple[str, ...],
+    markers: tuple[str, str],
+    expected_events: int,
 ) -> dict[str, Any]:
-    """Delete the evidence and candidates this run created, then confirm search drops them."""
+    """Delete the evidence and candidates this run created, then confirm search drops them.
+
+    A headless recall turn delivers its own ingest fire-and-forget, so the last
+    event can land after the run returns; the loop keeps deleting matching
+    records until the expected number has arrived and nothing is left.
+    """
     metadata_dir = str(config.get("metadata_dir", "metadata"))
     daily_dir = str(config["daily_dir"])
+    timezone_name = config.get("timezone")
     store = EventStore.from_workspace(workspace, metadata_dir)
     removed: list[str] = []
-    records = evidence_records(workspace, metadata_dir)
-    for record in records:
-        text = record_text(record)
-        if not any(marker in text for marker in markers):
-            continue
-        try:
-            event = RawEvent.from_record(record)
-        except ValueError:
-            continue
-        candidate = workspace / candidate_relative_path(event, daily_dir, config.get("timezone"))
+    removed_candidates: set[Path] = set()
+    deadline = time.monotonic() + CLEANUP_TIMEOUT_SECONDS
+    while time.monotonic() < deadline:
+        still_present = False
+        for record in evidence_records(workspace, metadata_dir):
+            if not any(marker in record_text(record) for marker in markers):
+                continue
+            still_present = True
+            try:
+                event = RawEvent.from_record(record)
+            except ValueError:
+                continue
+            candidate = workspace / candidate_relative_path(event, daily_dir, timezone_name)
+            store.path_for(event.event_id).unlink(missing_ok=True)
+            candidate.unlink(missing_ok=True)
+            removed.append(event.event_id)
+            removed_candidates.add(candidate)
+        if len(removed) >= expected_events and not still_present:
+            break
+        time.sleep(0.5)
+
+    # A formation pass may have raced the deletion; drop those candidates too.
+    time.sleep(1.2)
+    for candidate in removed_candidates:
         candidate.unlink(missing_ok=True)
-        store.path_for(event.event_id).unlink(missing_ok=True)
-        removed.append(event.event_id)
 
-    def gone() -> bool:
-        hits = search_hits(endpoint, markers[0])
-        return not any(str(hit.get("path", "")).endswith(CANDIDATE_GLOB) for hit in hits)
+    def files_gone() -> bool:
+        return not any(candidate.exists() for candidate in removed_candidates)
 
+    def index_gone() -> bool:
+        hits = search_hits(endpoint, markers[1])
+        paths = {str(hit.get("path", "")) for hit in hits}
+        return not {candidate.relative_to(workspace).as_posix() for candidate in removed_candidates} & paths
+
+    files_clean = True
+    index_clean = True
     try:
-        wait_for(gone, timeout=SEARCH_SETTLE_TIMEOUT_SECONDS, what="the index to drop the acceptance candidate")
-        indexed = True
+        wait_for(files_gone, timeout=5, what="the acceptance candidates to disappear from disk")
     except AcceptanceError:
-        indexed = False
-    return {"removed_event_ids": removed, "search_index_clean": indexed}
+        files_clean = False
+    try:
+        wait_for(index_gone, timeout=SEARCH_SETTLE_TIMEOUT_SECONDS, what="the index to drop the acceptance candidates")
+    except AcceptanceError:
+        index_clean = False
+    return {
+        "removed_event_ids": removed,
+        "files_clean": files_clean,
+        "search_index_clean": index_clean,
+    }
 
 
 def parse_args(argv: list[str]) -> argparse.Namespace:
@@ -514,9 +546,8 @@ def main(argv: list[str]) -> int:
                 prompt = f"记住这个约定：唯一标记 {label}，verification token 是 {token}。请用一句话确认你记住了。"
                 seed = run_headless(home, patch, prompt)
                 check(seed["code"] == 0, "the seeding headless run exits cleanly")
-                records = evidence_records(workspace, str(config.get("metadata_dir", "metadata")))
-
                 def find_seed() -> dict[str, Any] | None:
+                    records = evidence_records(workspace, str(config.get("metadata_dir", "metadata")))
                     return next(
                         (
                             record
@@ -566,7 +597,8 @@ def main(argv: list[str]) -> int:
     finally:
         if not options.keep_artifacts:
             print("  --  removing the artifacts this run created")
-            summary["cleanup"] = cleanup_artifacts(endpoint, workspace, config, (token, label))
+            expected_events = 1 if options.skip_llm else 2
+            summary["cleanup"] = cleanup_artifacts(endpoint, workspace, config, (token, label), expected_events)
 
     if options.skip_llm:
         print("[3/5] recall turns skipped (--skip-llm)")

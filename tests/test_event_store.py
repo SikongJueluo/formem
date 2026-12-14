@@ -100,7 +100,7 @@ def test_concurrent_conflicting_writers_cannot_replace_evidence(
     first = RawEvent.from_request(ingest_payload(cwd="/work/a"))
     second = RawEvent.from_request(ingest_payload(cwd="/work/b"))
     barrier = threading.Barrier(2)
-    outcomes: list[object] = []
+    outcomes: dict[str, object] = {}
     lock = threading.Lock()
 
     def save(event: RawEvent) -> None:
@@ -110,7 +110,7 @@ def test_concurrent_conflicting_writers_cannot_replace_evidence(
         except EventConflictError as error:
             outcome = error
         with lock:
-            outcomes.append(outcome)
+            outcomes[str(event.cwd)] = outcome
 
     threads = [threading.Thread(target=save, args=(event,)) for event in (first, second)]
     for thread in threads:
@@ -118,12 +118,12 @@ def test_concurrent_conflicting_writers_cannot_replace_evidence(
     for thread in threads:
         thread.join(timeout=5)
 
-    assert outcomes.count(True) == 1
-    assert sum(isinstance(outcome, EventConflictError) for outcome in outcomes) == 1
+    assert list(outcomes.values()).count(True) == 1
+    assert sum(isinstance(outcome, EventConflictError) for outcome in outcomes.values()) == 1
     stored = store.scan().events
     assert len(stored) == 1
-    winner = first if outcomes[0] is True else second
-    assert stored[0].cwd == winner.cwd
+    winner = next(cwd for cwd, outcome in outcomes.items() if outcome is True)
+    assert stored[0].cwd == winner
 
 
 def test_scan_orders_by_receipt_and_reports_unreadable_files(

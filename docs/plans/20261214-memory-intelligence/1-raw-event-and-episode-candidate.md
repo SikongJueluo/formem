@@ -163,3 +163,30 @@ HTTP 返回 `accepted` 后立即记单调时钟，以 0.2s 轮询候选文件出
 - 最终修复层：cleanup 失败改为 `check` 失败退出，`files_gone` 同时检查证据与候选，`expected_events`
   作为失败条件。**按合同「最多 3 轮，未收敛则停止并报告」，第 3 轮仍未收敛，评审到此停止；最后这个
   修复未再经独立复审，只做了命令级验证（正常 run exit 0 且 cleanup 两项均为 true），由用户决定是否接受。**
+
+## Review
+
+### Reviewed revision
+
+- Round 1: formem `1c1c93a5` / nixos `3a738c1c` → rework, 5 blocking（事件循环阻塞、原子发布竞态与持久性、坏文件阻塞全量、延迟口径、验收脚本污染与 frontmatter 解析）。
+- Round 2: formem `4b110ba7` / nixos `1e6e8528` → rework, 3 blocking（cleanup 通配符恒真、seed 轮询静态快照、晚到 ingest 清理竞态）。
+- Round 3: formem `fb307099` / nixos `e95bda3e` → rework, 1 blocking（cleanup 失败不让验收失败、未校验证据文件、`expected_events` 未作失败条件）；该 nixos 层随后被另一个并发会话重新 describe（`8ceb5bb9`，内容 diff 0 文件）。
+- 最终验收门修复 formem `9ad893be` **没有再经独立复审**：复审预算在第 3 轮返工后到期，而「3 轮返工 + 1 轮验证」的约定是本次复盘才落地的。nix 打包归项目与 CI 的 `efef2262` 同样只经过本页记录的命令级检查，未经独立复审。
+
+### Against expectations
+
+- Met：endpoint（`/ingest_turn` accepted → 异步候选 → 既有 DSH 召回）；boundary（不改 DSH、无 LLM key、模型类 job 与 web/MCP 保持关闭）；真实插件装载（nix venv 内 reme 0.4.2.3 + formem + `reme.plugins` entry point，探针与真实服务均加载）；接收不等形成（受控阻塞单测 + 探针）；重复/冲突；重启恢复；证据隔离与溯源；真实两轮 headless 召回（第二轮仅 label 仍答出 token，日志注入含 token 与候选路径）；零模型/失败降级；索引延迟按「客户端观测 accepted」口径实测并回填；DSH typecheck、ingest/read 回归；formem 59 tests、ruff、pyright。
+- Not met：独立评审收敛条款（三轮均 rework，最终修复未复审）；评审时 DSH `npx oxlint` 报 6 个既有错误（非本轮改动，复盘时复查已恢复 0 错误、退出码 0）。
+- Carried 到下一 loop：① workspace/项目隔离（本会话召回实际混入 crew、jikuo 等其他项目记忆）；② 长 turn 的 chunk 切分 + DSH 640 字符注入预算可能拆开 label/token；③ 候选删除后会被证据重新形成（无删除语义）。
+
+### Environment and harness
+
+- skills `2ffc103e`：`loop-discuss` 评审条款改为「3 轮返工 + 1 轮只复核阻断问题的验证轮（不计入上限）」；数值验收要求写明区间两端的观测者并用不同字段名；`loop-iterate` 的信号措辞同步。nixos 的 `sources.lock.json` 已由 `nix run .#skills-sources-lock` 更新到该提交。
+- formem `efef2262`：nix 打包定义移入项目 `nix/package.nix`；新增 GitHub Actions（pytest/ruff/pyright）；新增 `AGENTS.md` 导航与 `docs/notes/reme-0.4.2.3-plugin-internals.md`。
+- nixos 层（现 `7adce3c5`）：`pkgs/reme/package.nix` 改为 import 项目的 `nix/package.nix`，formem-src 跟进到 `efef2262`；`home/ai/AGENTS.base.md` 新增会话约定——并发会话共享 jj 仓与 `~/.reme`、bash 的 `/tmp` 仅 shell 可见、长驻服务必须用 managed background job、会改宿主目录的验收需先申请写域。
+- `session-tmp` 提示中「file 工具可读 `$DSH_SCRATCH`」的表述与实测不符，由用户自行在 dsh-extensions 修正。
+
+### Input to the next loop
+
+- Big circle：维持。formem 仍是独立 Memory Intelligence，ReMe 提供文件/索引/任务基础设施。
+- New starting point：formem `efef2262` 为最新；nix 输入同 rev；服务端包代码与已部署版本一致（`src/formem` 未变），无需再 switch；下一 loop 建议优先 workspace/项目隔离（召回按工作区过滤），其次是长 turn 的分块/提炼，再是候选删除与晋升语义。

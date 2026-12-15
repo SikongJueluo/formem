@@ -3,9 +3,14 @@
 # Two backends: the `ingest_turn` HTTP job accepts the DSH v1 payload and
 # persists RawEvent evidence; `episode_formation` is the background job that
 # projects pending evidence into searchable EpisodeCandidate notes.
+#
+# `search_scoped` is the recall endpoint DSH calls instead of `/search`: it runs
+# the regular search step behind a scope step, so episode candidates outside the
+# requesting session's project are excluded before the search truncates.
 backends:
   ingest_turn: formem.jobs:IngestTurnJob
   episode_formation: formem.jobs:EpisodeFormationJob
+  search_scope: formem.steps:SearchScopeStep
 
 application_defaults:
   jobs:
@@ -20,3 +25,36 @@ application_defaults:
       enabled: true
       enable_serve: false
       poll_interval: 1.0
+    search_scoped:
+      backend: base
+      description: >-
+        Hybrid workspace search for automatic recall: episode candidates are
+        restricted to the requesting session's project, other notes are not.
+      enabled: true
+      enable_serve: true
+      parameters:
+        type: object
+        properties:
+          query:
+            type: string
+            description: "search query"
+          cwd:
+            type: string
+            description: "absolute working directory of the requesting session; '' when unknown"
+            default: ""
+          limit:
+            type: integer
+            description: "max results, applied after the scope filter"
+            default: 5
+          min_score:
+            type: number
+            description: "minimum returned score; 0 disables filtering"
+            default: 0.0
+        required:
+          - query
+      steps:
+        - backend: search_scope
+        # Link expansion would pull the text of linked files into the answer,
+        # and a linked episode from another project would bypass the scope.
+        - backend: search_step
+          expand_links: false

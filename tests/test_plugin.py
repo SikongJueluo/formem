@@ -6,6 +6,7 @@ from reme.enumeration import ComponentEnum
 from reme.plugin import PluginManager, resolve_plugin_runtime
 
 from formem.jobs import EpisodeFormationJob, IngestTurnJob
+from formem.steps import SearchScopeStep
 
 
 def test_formem_is_discovered_as_a_reme_plugin() -> None:
@@ -16,6 +17,7 @@ def test_formem_is_discovered_as_a_reme_plugin() -> None:
     assert backends == {
         "ingest_turn": IngestTurnJob,
         "episode_formation": EpisodeFormationJob,
+        "search_scope": SearchScopeStep,
     }
 
 
@@ -24,6 +26,7 @@ def test_plugin_registers_the_jobs_and_their_defaults() -> None:
 
     assert runtime.registry.get(ComponentEnum.JOB, "ingest_turn") is IngestTurnJob
     assert runtime.registry.get(ComponentEnum.JOB, "episode_formation") is EpisodeFormationJob
+    assert runtime.registry.get(ComponentEnum.STEP, "search_scope") is SearchScopeStep
     jobs = runtime.config["jobs"]
     assert jobs["ingest_turn"]["backend"] == "ingest_turn"
     assert jobs["ingest_turn"]["enabled"] is True

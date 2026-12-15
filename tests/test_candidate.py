@@ -13,6 +13,7 @@ import yaml
 from formem.candidate import (
     UNVERIFIED_NOTICE,
     candidate_relative_path,
+    read_front_matter,
     render_candidate,
     write_candidate,
 )
@@ -97,3 +98,46 @@ def test_candidate_keeps_every_message_in_turn_order(ingest_payload: IngestPaylo
 
     positions = [body.index(text) for text in ("第一句用户请求", "第一句助手回答", "第二句用户追问", "第二句助手回答")]
     assert positions == sorted(positions)
+
+
+def test_header_survives_text_that_could_look_like_the_closing_delimiter(
+    ingest_payload: IngestPayload,
+) -> None:
+    """ReMe ends the header at any line that strips to "---", so no field may wrap."""
+    payload = ingest_payload(
+        messages=[
+            {"role": "user", "text": "x" * 80 + " ---\nB-MARKER"},
+            {"role": "assistant", "text": "ok"},
+        ],
+    )
+    rendered = render_candidate(RawEvent.from_request(payload))
+
+    lines = rendered.splitlines()
+    assert lines[0] == "---"
+    closing = next(index for index, line in enumerate(lines[1:], start=1) if line.strip() == "---")
+    header = yaml.safe_load("\n".join(lines[1:closing]))
+
+    assert header["kind"] == "episode"
+    assert header["workspace"] == "/work/project"
+    assert header["description"] == "x" * 80 + " ---"
+
+
+def test_read_front_matter_reads_the_block_formem_writes(tmp_path: Path, ingest_payload: IngestPayload) -> None:
+    path = tmp_path / "daily" / "2026-12-14" / "episode-deadbeef.md"
+    path.parent.mkdir(parents=True)
+    path.write_text(render_candidate(RawEvent.from_request(ingest_payload())), encoding="utf-8")
+
+    header = read_front_matter(path)
+
+    assert header["kind"] == "episode"
+    assert header["workspace"] == "/work/project"
+    assert header["evidence_event_id"] == "session-1:7"
+
+
+def test_read_front_matter_tolerates_a_missing_or_unterminated_header(tmp_path: Path) -> None:
+    missing = tmp_path / "missing.md"
+    unterminated = tmp_path / "unterminated.md"
+    unterminated.write_text("---\nkind: episode\n", encoding="utf-8")
+
+    assert read_front_matter(missing) == {}
+    assert read_front_matter(unterminated) == {}

@@ -606,3 +606,85 @@ async def test_an_unrelated_later_turn_gets_its_own_episode(tmp_path: Path) -> N
     unrelated_body = unrelated.read_text(encoding="utf-8")
     assert "删除 cache 目录" in unrelated_body
     assert "查一下目录" not in unrelated_body
+
+
+async def test_a_failed_continuation_residual_keeps_the_previous_episode(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    context = _context(tmp_path)
+    repo = _repo(tmp_path)
+    note = await _form_first_turn(context, repo)
+    before = note.read_text(encoding="utf-8")
+    model = FakeModel(
+        {
+            "problem": {"text": "要在正确目录里找到随机文件", "evidence": [1, 3]},
+            "conditions": [],
+            "steps": [{"kind": "attempt", "text": "先查错目录", "evidence": [2]}],
+            "outcome": "resolved",
+            "facts": [],
+            "decisions": [],
+            "inferences": [],
+            "associations": [],
+        }
+    )
+    job = _job(context, model, retry_cooldown=0.0)
+    _save(context, repo, turn=2, messages=[("user", "换正确目录再看看"), ("assistant", "找到文件了")])
+
+    import formem.observer as observer_module
+
+    real_create = observer_module.create_atomic
+    failing = {"now": True}
+
+    def guarded(path: Path, content: str) -> bool:
+        if failing["now"]:
+            raise OSError("disk full")
+        return real_create(path, content)
+
+    monkeypatch.setattr(observer_module, "create_atomic", guarded)
+    assert await job.tick() == 0
+
+    assert note.read_text(encoding="utf-8") == before
+    assert _episodes(context) == [note]
+    state = StateStore.from_workspace(context.app_config.workspace_dir, context.app_config.metadata_dir).read()
+    assert next(iter(state.attempts.values())).count == 1
+
+    failing["now"] = False
+    assert await job.tick() == 1
+    formed = [path for path in _episodes(context) if read_front_matter(path).get("status") == "formed"]
+    assert formed == [note]
+    assert _turns_of(note) == [1, 2]
+
+
+async def test_a_failed_residual_write_does_not_publish_a_new_episode(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    context = _context(tmp_path)
+    repo = _repo(tmp_path)
+    model = FakeModel(
+        {
+            "problem": {"text": "查一下目录", "evidence": [1]},
+            "conditions": [],
+            "steps": [{"kind": "attempt", "text": "先看目录", "evidence": [1]}],
+            "outcome": "insufficient",
+            "facts": [],
+            "decisions": [],
+            "inferences": [],
+            "associations": [],
+        }
+    )
+    job = _job(context, model, retry_cooldown=0.0)
+    await job.tick()
+    _save(context, repo, turn=1, messages=[("user", "查一下目录"), ("assistant", "先看错目录")])
+
+    import formem.observer as observer_module
+
+    def always_fail(path: Path, content: str) -> bool:
+        del path, content
+        raise OSError("disk full")
+
+    monkeypatch.setattr(observer_module, "create_atomic", always_fail)
+    assert await job.tick() == 0
+
+    assert _episodes(context) == []
+    state = StateStore.from_workspace(context.app_config.workspace_dir, context.app_config.metadata_dir).read()
+    assert next(iter(state.attempts.values())).count == 1

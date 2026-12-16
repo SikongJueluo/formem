@@ -572,13 +572,13 @@ class ObserverFormationJob(BackgroundJob):
             usage_id=usage_id,
             residual_paths=residuals,
         )
-        created = create_atomic(workspace / formed_rel, rendered)
         for event, residual_rel in zip(
             [event for event in batch.events if event.event_id in remaining],
             residuals,
         ):
             text = render_residual(event, remaining[event.event_id], project=batch.project, formed_path=formed_rel)
             create_atomic(workspace / residual_rel, text)
+        created = create_atomic(workspace / formed_rel, rendered)
         return formed_rel, residuals, created
 
     def _publish_continuation(
@@ -608,13 +608,13 @@ class ObserverFormationJob(BackgroundJob):
             usage_id=usage_id,
             residual_paths=residuals,
         )
-        replace_atomic(workspace / formed_rel, rendered)
         for event, residual_rel in zip(
             [event for event in batch.new_events if event.event_id in remaining],
             new_residuals,
         ):
             text = render_residual(event, remaining[event.event_id], project=batch.project, formed_path=formed_rel)
             create_atomic(workspace / residual_rel, text)
+        replace_atomic(workspace / formed_rel, rendered)
         return formed_rel, residuals, False
 
     def _app_config(self) -> Any:

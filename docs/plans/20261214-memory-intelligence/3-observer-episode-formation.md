@@ -1,6 +1,6 @@
 # Loop 6 计划草案 · 从对话和执行轨迹形成情景记忆
 
-2026-12-16 · formem 第 3 轮，承接[项目隔离与复盘](<2-project-scoped-episode-recall.md#review>)。本页记录已讨论的产品方向，接口与自动验收为建议方案，尚未冻结。
+2026-12-16 · formem 第 3 轮，承接[项目隔离与复盘](<2-project-scoped-episode-recall.md#review>)。本页记录已讨论的产品方向。接口与默认开关已于 2026-12-16 按用户确认冻结，见[冻结基线](#冻结基线2026-12-16-实现用)；自动验收口径沿用下方表格，实现时只回填命令与实测值。
 
 ## Final goal
 
@@ -87,12 +87,30 @@ formem 按调用记录能取得的输入、输出、缓存 Token、模型、时�
 | 5. 启用边界与历史 | 旧配置、无模型、首次启用、重启分别验证。启用前的记录和预览均不产生模型请求。确认后只处理选定项目和时间范围的未覆盖内容。重复确认、部分失败与恢复后，任务进度可核对。 |
 | 6. 用量与费用 | 对照模拟端点实际收到的请求与返回用量，分别验证增量、历史、重试及缺失用量。已知账目可复算，缺单价不显示零费用，不完整的统计不能标为完整。 |
 
-**自动化命令**　下列为实现后的验收入口。新增 Observer 验收脚本暂定名，需在实现时写回实际命令和模型配置方式。
+**自动化命令**　实现时确定的验收入口；真实模型与真实 DSH 会话均为显式开关。
 
 | 仓库 | 命令 |
 | --- | --- |
-| formem | `uv run pytest`、`uv run ruff check .`、`uv run pyright src tests scripts`、`uv run python scripts/accept-episode-recall.py`、拟新增 `uv run python scripts/accept-observer.py` |
-| dsh-extensions | `pnpm check:quality`（含全仓类型检查、Lint、构建与测试）、`node scripts/reme-ingest-accept.mjs`、`node scripts/reme-accept.mjs` |
+| formem | `uv run pytest`、`uv run ruff check .`、`uv run pyright src tests scripts`、`uv run python scripts/accept-episode-recall.py`、`uv run python scripts/accept-observer.py`（模拟六组场景）、`uv run python scripts/accept-observer.py --real-model --with-dsh`（另跑真实 DeepSeek 语义样本与一次真实 DSH 会话） |
+| dsh-extensions | `pnpm check:quality`（含全仓类型检查、Lint、构建与测试）、`node scripts/reme-ingest-accept.mjs`、`node scripts/reme-accept.mjs`、`node scripts/reme-trace-accept.mjs`（轨迹采集/脱敏/独立失败） |
+
+`accept-observer.py` 自建隔离 ReMe（临时 workspace、空闲端口、关闭 web/MCP 与三个原生模型 job），
+模型端点默认是 `scripts/observer_probe.py` 的回环 chat-completions 服务（可脚本化错答、失败与用量）；
+`--real-model` 才用 `/run/user/1000/agenix/deepseek-api-key` 与 `deepseek-v4-pro`。
+Observer 组件的 `max_retries` 与 `client_kwargs.max_retries` 都必须为 0：前者管 AgentScope 策略循环，
+后者管 OpenAI 客户端自己的 5xx 重试，只关一个会让 HTTP 请求数多于账目、`usage_complete` 不再真实。
+
+**实测（2026-12-16）**　全部在本机隔离环境完成，不写 `~/.reme`，不碰 2333。
+
+| 项目 | 结果 |
+| --- | --- |
+| formem 测试与静态检查 | `pytest` 283 passed；`ruff`、`pyright` 无错误 |
+| DSH 端轨迹验收 | `reme-trace-accept.mjs`：25 项断言、13.8 秒；真实会话投递 1 份轨迹、2 个调用；`sk-` 形态密钥被替换为 `<redacted:key-prefix>` 且原文未离开 DSH；未配置 trace 时零轨迹流量；轨迹端点返回 500 时对话投递仍成功 |
+| Observer 模拟验收 | `accept-observer.py`：89 项断言、28.76–28.99 秒、10 次回环模型请求；覆盖无模型路径、旧配置零调用、起点与历史（预览计数、确认去重、完成后跳过已处理）、短答指认、部分覆盖切换、失败有界重试与原文仍可召回、轨迹隐私、用量一致与单价复算 |
+| Observer 真实模型与真实会话 | 单独运行：`--real-model` 92 项断言约 37 秒，`--with-dsh` 95 项断言约 42 秒；两者同时为 98 项断言、50–63 秒。真实 DeepSeek 调用进入账本；一次真实 DSH headless 会话（失败命令→修正→确认）完成「轨迹落盘→情景形成→范围检索召回」；配置单价后费用按公式复算为 0.002520 USD |
+| DSH 端质量与轨迹验收 | `packages/reme` 91 tests、typecheck、build 通过；`pnpm check:quality` 15/15 通过；`reme-trace-accept.mjs` 25 项断言、12–13 秒（真实会话投递 1 份轨迹、2 个调用） |
+| 真实语义结论 | 脚本用转发代理记录模型原始返回（`raw_report`）。固定样本上模型输出不稳定：有时对两条提议都返回 `confirmed: false`（引用 E2+E4、E3+E4），有时不给出可解析的决定段。formem 分别判为「待核实/未获确认」或如实报告没有决定行；即模型没有唯一指认紧邻提议 E3，且极性判为不同意。语义效果记为未达预期，校验机制与模拟场景不受影响 |
+| 项目隔离回归 | `accept-episode-recall.py --skip-llm`：36 项检查、14.31 秒，清理后全局索引与磁盘无残留 |
 
 合成探针用同一客户端的单调时钟记录 `accepted_to_episode_hit_s`，从收到样本最后一轮的 `accepted` 到首次在范围查询响应中看到目标情景。真实会话若看不到投递回执，只记录切换前后的结果。Observer 另记 `model_call_s`，从发起一次模型调用到收到结果或报错。耗时、调用次数和轨迹占用在实现时实测回填，不预设阈值。轮询判断就绪，验收结束后核对临时磁盘、全局索引及进程均已清理，清理失败须报错。
 
@@ -103,3 +121,155 @@ formem 按调用记录能取得的输入、输出、缓存 Token、模型、时�
 3. 提供用量查询和历史预览、启动、进度接口。对照模拟端点与真实模型分别报告结果，运行两仓质量检查、项目隔离回归与上述验收。
 4. **独立评审**　自动验收通过后记录两仓准确的受审修订，冻结受审层，由未参与实现的子代理按合同评审实现与测试。改写受审层会使评审失效。阻塞项另起一层修复再复审，最多返工 3 轮。第 3 轮后允许一次只核对该轮阻塞项的验证，仍未通过就停止并报告。
 5. **复盘**　评审通过后进入 `loop-iterate`，在本页末尾追加受审修订、逐项结果、费用与数据增长实测、未验证项和遗留问题，为 Loop 7 客户端提供依据。
+
+## 冻结基线（2026-12-16 实现用）
+
+用户 2026-12-16 确认：轨迹采集与 Observer 都需显式启用；六组自动验收沿用上表；首版只在同项目、同会话内跨轮处理。真实语义验收用 DeepSeek（模型 `deepseek-v4-pro`），凭据由部署方在运行时提供，不写入仓库；其余场景用回环模拟端点。下列形状是两仓实现与测试的合同，改动须同时改两仓并说明理由。
+
+### 1 轨迹投递协议 v1
+
+`POST {endpoint}/ingest_trace`，`v: 1`。与 `/ingest_turn` 完全独立：轨迹投递失败不影响对话投递，反之亦然。
+
+| 字段 | 语义 |
+| --- | --- |
+| `v` | 固定 `1` |
+| `session_id` | 非空，不含 `:`（与 RawEvent 同规则） |
+| `turn` | 非负整数，本批调用所属轮次 |
+| `cwd` | 可选绝对值目录 |
+| `calls[]` | 本轮可观察的工具调用，按 `seq`/`started_at` 排序 |
+| `calls[].call_id` | DSH 调用标识；同一 `(session_id, turn)` 内唯一 |
+| `calls[].name` | 工具名 |
+| `calls[].turn` / `calls[].step` | 该调用原本所属的轮与步 |
+| `calls[].seq` | 可选，DSH 会话日志序号，用于稳定排序 |
+| `calls[].started_at` / `ended_at` | 可观察的 epoch 毫秒；`ended_at` 缺失表示它出现时结果尚未可见 |
+| `calls[].status` | `ok` / `error` / `unknown`（`unknown` 时不解释为成功） |
+| `calls[].arguments` / `calls[].result` | 已脱敏文本，必须可截断但不得不可辨认 |
+| `calls[].error` | `{name, code, reason?}` 或 `null` |
+| `calls[].meta` | 可选 JSON |
+| `calls[].redactions[]` | 命中并替换过的脱敏规则名 |
+| `calls[].truncated` | 该字段被长度限制截断 |
+| `gaps[]` | 没有可观察结果的 `call_id`：`calls[]` 里 `ended_at` 缺失的调用，以及因限额被丢弃的调用 |
+
+服务端按 `(session_id, turn)` 归组；相同内容重复投递不写新文件。同一归组下内容不同则作为**后续观察**追加保存，原记录不改写，读取时按 `call_id` 合并：名称与参数取最早记录，结果取最早可见的那次，并保留其 `received_at`。合并视图的 `gaps` 等于合并后 `ended_at` 缺失的 `call_id`，顺序随合并后的调用顺序；同一投递内重复的 `call_id` 整条拒绝。可选字段（`seq`、`started_at`、`ended_at`、`meta`、`error.reason`）允许显式 `null`，按缺省处理。轨迹存放在 `metadata/formem/traces/`，不进入索引。
+
+DSH 端拒绝投递超过 `maxCalls`、单字段超过 `maxItemChars` 或总量超过 `maxTotalChars` 的记录，截断处标 `truncated`。出站前必须脱敏：`sk-`/`ghp_`/`github_pat_`/`AKIA`/`xox*-` 形态密钥、`Bearer` 令牌、URL userinfo、`api_key|token|secret|password|credential` 赋值式、`*KEY|*TOKEN|*SECRET|*PASSWORD*=` 环境变量行、PEM 私钥块。不采集 `reasoning` 块。
+
+### 2 情景笔记格式 v2
+
+形成的情景写在 `daily/<day>/episode-<digest>-formed.md`，仍是 `kind: episode`，靠 `status` 区分。frontmatter 至少包含：`status: formed`、`schema_version: 2`、`workspace`、`project`（`repo:`/`dir:` 归属键，由 formem 从证据确定，不用模型输出）、`session_id`、`turns`、`occurred_at`、`model`、`usage_id`、`citations[]`、`covered[]`、`residual_paths[]`。正文按问题、经过、结果、判断、联想、依据分节；每条主张末尾带 `[E1]`/`[T1]` 标记，`citations` 给出这些标记对应的原始事件片段或调用。事后归纳的联想必须标为事后归纳。
+
+部分覆盖时另写 `daily/<day>/episode-<digest>-rest.md`，`status: residual`，只含未被该情景覆盖的原文片段，带同一个 `evidence_event_id` 与 `fragments`。完全覆盖则不写。
+
+### 3 Observer 结构化输出与校验
+
+Observer 通过 `self.bind("observer", BaseAsLLM, optional=True)` 取命名模型；未声明 `components.as_llm.observer` 时为零调用。调用 `generate_structured_output(messages, EpisodeDraft, tool_choice=ToolChoice(mode="generate_structured_output"))`，不启用内置写回、不套 Agent 封装。批次只含同一项目、同一会话、启用起点之后的证据，按轮次连续切分。
+
+模型返回 `problem`、`conditions[]`、`steps[]`（含 `kind`、可选的事前 `expectation`）、`outcome`、`facts[]`、`decisions[]`、`inferences[]`、`associations[]`，每条带证据编号。formem 逐条校验：编号属于本批；每条主张至少一个编号；说话者与先后顺序相符；短答确认必须指向紧邻的前一提案，指代不明时 `confirmed` 留空并在正文标「待核实」；只有事前明确表达过的预期才能写入 `expectation`。校验失败只丢弃对应主张，不整体重试；模型调用失败按有界次数重试并保留待处理状态。校验不能确认的事实不得改写成用户原话。
+
+### 4 用量与状态
+
+`metadata/formem/usage.jsonl` 逐次调用追加：`id`、`task`（`incremental`/`history`）、`task_id`、`batch`、`model`、`provider`、起止时间、延迟、`outcome`（`success`/`error`/`invalid`）、`attempt`、`retry_of`、输入/输出/缓存读/缓存写 Token、`usage_complete`。`usage_complete` 仅在模型 `max_retries=0` 且返回了用量时为真；否则汇总必须标不完整。费用按配置的单价表计算；缺单价时 `cost` 为 `null`，绝不记 0。
+
+`metadata/formem/observer-state.json` 记录首次启用时间与增量起点；重启沿用，不自动回溯。历史任务存 `metadata/formem/history/<task_id>.json`，按预览选择摘要去重。
+
+### 5 服务端接口
+
+均为 `POST /<job>`，输入输出用 `Response.answer`：
+
+| job | 输入 | 输出 |
+| --- | --- | --- |
+| `ingest_trace` | 上文轨迹协议 | `{trace_id, status: accepted|duplicate}` |
+| `observer_status` | 无 | Observer 可用性、起点、待处理批次、情景数、用量汇总与完整性 |
+| `observer_history_preview` | `project?`、`session_id?`、`since?`、`until?` | 只在本地统计：`preview_id`、范围、数量、目标模型；不建任务、不调模型 |
+| `observer_history_confirm` | `preview_id` | `task_id`；同一预览重复确认返回同一任务 |
+| `observer_history_status` | `task_id` | 状态、进度、成功/失败/跳过数、用量 |
+| `observer_usage` | `project?`、`task?`、`model?`、`since?`、`until?` | 汇总、完整性、已知单价的费用或 `null` |
+
+接口不返回原始轨迹、提示词或任何凭据。
+
+### 6 召回切换
+
+沿用上一轮范围规则。`SearchScopeStep` 先在索引节点里找出本项目可见的 `status: formed` 情景，收集其 `covered[].event_id` 与 `residual_paths`；只有当该情景及其全部 residual 笔记都已进入索引时，才把这些事件的原文候选排除在外，否则原文继续可召回。`status: residual` 笔记按情景处理，同样受项目归属约束。索引未就绪或新版发布失败时，旧视图保持可用。
+
+### 7 默认开关
+
+沿用旧配置时：`/ingest_turn`、原文候选和项目隔离照常；`observer_formation` 关闭、`components.as_llm.observer` 未声明，模型调用为零。`ingest_trace` 服务端可默认开启（只在 DSH 显式启用轨迹采集后才有流量）；DSH 端 `trace.enabled` 默认 `false`。启用采集后即使没有模型也保留证据。历史补处理必须另行发起。
+
+
+### 未验证与遗留（2026-12-16 复盘输入）
+
+以下在本轮实现中未覆盖或被显式留到后续轮次，评审与复盘时按此核对，不要当作已验证：
+
+- **召回切换的观测面**：未在「情景尚未进入索引」的窗口内用 `/search_scoped` 命中原文候选（只有服务重启前的旧配置阶段证明了原文可召回）；场景 4 内部未构造「未被任何情景覆盖的另一事件」来断言其原文仍可召回（失败批次的可召回是在场景 5 验证的）。
+- **情景 frontmatter 全字段**：验收只逐条检查了 `status/project/session_id/citations/covered/model/usage_id/schema_version` 的一部分；`turns`、`workspace`、`residual_paths` 与 `citations[].event_id → evidence 文件` 的映射未在验收脚本中断言（单测覆盖了渲染）。
+- **账目细节**：坏引用批次在账本里记为模型调用成功（`outcome=success`、用量完整），形成失败记录在 `state.attempts` 与 `blocked_batches`；验收未把「坏引用自身」断言为 invalid/error。503 的 `attempt=0/1` 与 `retry_of` 链、坏引用前后的证据哈希也未逐项断言。
+- **轨迹隐私的深度**：验收检查了敏感标记不进入索引与模型出站不含外仓材料，但「同项目另一会话标记」「逐批只含同项目同会话」「formed 正文与宽查询均无标记」「重复投递幂等与合并视图」未逐项断言；DSH 侧脱敏形态边界（短 Bearer、未闭合 PEM、`AKIA` 长度）未覆盖。
+- **真实语义效果**：DeepSeek 的指认与极性在固定样本上不稳定（两次运行一次给出两条 `confirmed=false`，一次没有决定段），未做多次统计；模型版本、提示与单次调用的原始返回已记录在验收 JSON，可复现。
+- **合同场景 1 的客户端侧**：`--with-dsh` 验证的是「轨迹落盘 → 情景形成 → `search_scoped` 命中」，没有验证新 DSH 会话里的 `reme-memory` 注入文本与问答质量；该路径沿用上一轮验收过的注入逻辑。
+- **历史任务与过滤**：未测 `since/until/session_id` 过滤的组合、历史任务部分失败后的重启续跑、以及增量与历史任务并发时的顺序。
+- **用量分类与缓存**：未按增量/历史/重试/缺失用量分别断言，未测多模型部分有价部分无价与缓存读写单价的组合。
+- **轨迹字段预算的已知例外**：`error` 含大量双引号或 emoji 时，按码点裁剪后序列化长度仍可能比 `maxItemChars` 多 1 字符；修复方向是按序列化长度迭代裁剪，并补双引号/emoji 单测。
+- **未做**：真实 DSH 会话跨多轮（`dsh headless` 单轮内多工具调用）、客户端管理页（Loop 7）、历史全量扫描、跨项目推广、技能提炼、主动联想。
+
+## Review
+
+### Reviewed revisions
+
+2026-12-16 按两仓 change-id 记录。评审期间未改写受审层；返工均另起一层，最后一轮只核对剩余阻塞项。
+
+| 评审 | formem | dsh-extensions | 结论 |
+| --- | --- | --- | --- |
+| 首轮 | `xstolosl`、`sszxtzul`、`luxszxmx` | `xuysuupy` | 返工 9 项：外仓轨迹可入批、非原文回应可被确认、发布失败不计重试、`usage_complete` 未覆盖客户端重试、历史预览未冻结轨迹、缺口/截断未入提示、`meta` 敏感键未脱敏、`error` 未计入预算、空结果被误判 gap。 |
+| 第二轮 | `ommlwmtv` | `ykqyqsny` | 6 项通过，3 项返工：长否定回复仍被确认、空轨迹预览仍纳入后来轨迹、`error`/总量预算边界仍可能越限或丢弃调用。 |
+| 第三轮 | `wyktznnk` | `unmyuvnr`、`xyyprtkv` | 前两项通过；`error` 预算在 24/30 字符边界仍越限、`maxTotalChars=1` 时有预算却返回 `undefined`。 |
+| 终验 | 同上 | `nynvnurq` | 两个主边界已修复（error 序列化在 24/30 字符预算下分别为 24/30；`maxTotalChars=1` 保留调用并把字段裁到 1 字符），但 JSON 转义（连续双引号）与 emoji 计长例外仍会超出 1 字符。按合同「终验未通过即停止」，本轮到此为止，该例外记入遗留。 |
+
+### Against expectations
+
+**合同内的交付与自动验收均通过。** 两仓质量门禁在此次修复层上全部通过：
+
+| 项目 | 实测 |
+| --- | --- |
+| formem | `pytest` 283 passed；`ruff`、`pyright` 无错误；`accept-observer.py` 89 项断言、28.76–29.2 秒、10 次回环模型请求；`--real-model` 92 项约 37 秒、`--with-dsh` 95 项约 42 秒、两者同跑 96–98 项 50–63 秒；`accept-episode-recall.py --skip-llm` 36 项约 14 秒 |
+| dsh-extensions | `packages/reme` 93 tests、typecheck、build 通过；`pnpm check:quality` 15/15 通过；`reme-trace-accept.mjs` 25 项断言、约 12–13 秒 |
+| 真实模型 | 合法结构时：raw 两条决定均 `confirmed:false`，formem 把非紧邻 E2 降为「待核实」、紧邻 E3 保留「未获确认」；schema slip 时连续 3 次不合法结构，脚本按 `formed:false` 记录原始返回与用量，不崩溃、不空等。两种形态均已实测 |
+| 费用 | 回环端点单价示例下 0.002520 USD 可复算；真实 DeepSeek 无单价表，只报 Token（11 次调用，约 2.3k 输入 / 0.7–0.9k 输出），费用保持未知，未记 0 |
+
+**轨迹字段预算有一个已知例外。** 修复后 `maxItemChars` 的主边界与「有预算就保留调用」都成立；但当 `error` 里含大量双引号（JSON 转义）或 emoji（UTF-8 多字节）时，序列化长度仍可能比预算多 1 字符。原因是裁剪按码点计算而预算约束的是序列化字符数；本轮按合同在终验停止，未再做第四轮修复。
+
+**真实语义效果未达预期。** 模型没有唯一指认紧邻提议 E3，且把「同意」判为不同意；formem 的校验与模拟场景不受影响，但这说明当前提示词与模型组合还不足以稳定解析短答指代。该结论已写入计划的「未验证与遗留」。
+
+### Environment and harness
+
+- 验收全部在隔离 workspace 与空闲端口完成，不写 `~/.reme`、不碰 2333；隔离服务、回环模型端点、转发代理与临时目录都在 `finally` 中停止并断言端口关闭，清理失败以非零退出。
+- 模型端点默认是回环 chat-completions（`scripts/observer_probe.py`），可脚本化错答、故障与用量；`--real-model` 经转发代理记录原始请求/响应，`--with-dsh` 另起一次真实 headless 会话。
+- 两处环境事实影响实现，已写入运行说明：AgentScope 策略重试与 OpenAI 客户端重试必须同时关闭（`max_retries` 与 `client_kwargs.max_retries`）账目才完整；`error`/`meta` 与文本字段一样需要预算与脱敏，否则会绕过出站保护。
+- 评审使用的是「冻结层 + 另起修复层」：受审层在评审期间未被改写，返工均以新层提交并单独复审。
+
+### Input to the next loop
+
+长期目标不变。下一轮建议先解决「短答指代」的提示词与模型选择（本轮固定在 `deepseek-v4-pro` 上表现不稳定），再讨论客户端管理页（Loop 7）需要的状态、用量与历史确认交互。计划末尾的「未验证与遗留」列出了本轮未覆盖的验收面，应作为下一轮起点而不是既有结论。
+
+
+## Retro
+
+### 本轮实际完成
+
+- 两仓接入：DSH 采集可观察轨迹并在出站前脱敏；formem 保存不可变轨迹、按项目与会话选批、调用命名模型形成情景、按片段切换召回。
+- 服务端闭环：起点/历史分离、有界重试、用量账本与单价、五个查询接口；情景与残篇都由 frontmatter 记录覆盖片段与引用。
+- 验收：两仓质量门禁通过；隔离模拟验收 89 项、真实模型 92 项、真实 DSH 会话 95 项、组合 96–98 项；全部自行清理并证明端口与目录已释放。
+- 独立评审三轮：首轮 9 项阻塞、第二轮 3 项、终验 1 项例外未过，均已记录。
+
+### 摩擦与教训
+
+1. **子代理写盘不可控**：三个并行 worker 在 20 多分钟内都没有落盘，最后两路由 Lead 接手；留出的写域约定没有解决问题。下一轮要么缩小任务并按小时检查产物，要么直接用更可靠的执行路径。
+2. **验收脚本自身也会撒谎**：第一版把「输入 Token == 100 × 成功调用数」写死，探针一改 token 就失败；后来改成账本逐行求和才稳定。合同要求「对照端点实际用量」，不能只对照自己。
+3. **模型账目有两个隐藏重试层**：AgentScope 策略循环与 OpenAI 客户端重试都要关闭，只关一个会让 HTTP 请求数多于账目。这个事实是本轮最贵的调试项，已写进运行说明。
+4. **真实模型不稳定是常态**：同一固定样本两次运行给出了不同结构（合法 JSON vs `problem` 字符串）；验收必须容忍 slip 并把原始返回留档，而不是假设一次成功。
+5. **「引用合法 ≠ 结论正确」在长文本上仍成立**：短答精确匹配能拦住翻转，但长句里的子串匹配需要用原文极性兜底；这条经验应带到下一轮。
+
+### 遗留与下一轮起点
+
+- 计划末尾「未验证与遗留」逐条列出未覆盖的验收面；其中「短答指代」是产品目标的核心，建议下一轮先做提示词与模型选型的对照实验。
+- 轨迹字段预算的 JSON 转义/emoji 例外：一等修复是「按序列化字节长度迭代裁剪」，需要一条单测覆盖双引号与 emoji。
+- 客户端管理页（Loop 7）所需的服务端接口已具备：状态、用量、历史预览/确认/进度；页面交互尚未设计。

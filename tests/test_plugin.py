@@ -7,6 +7,7 @@ from reme.plugin import PluginManager, resolve_plugin_runtime
 
 from formem.jobs import EpisodeFormationJob, IngestTurnJob
 from formem.steps import SearchScopeStep
+from formem.trace_job import IngestTraceJob
 
 
 def test_formem_is_discovered_as_a_reme_plugin() -> None:
@@ -16,6 +17,7 @@ def test_formem_is_discovered_as_a_reme_plugin() -> None:
     backends = {backend.name: backend.implementation for backend in manager.plugins[0].backends}
     assert backends == {
         "ingest_turn": IngestTurnJob,
+        "ingest_trace": IngestTraceJob,
         "episode_formation": EpisodeFormationJob,
         "search_scope": SearchScopeStep,
     }
@@ -31,6 +33,7 @@ def test_plugin_registers_the_jobs_and_their_defaults() -> None:
     assert jobs["ingest_turn"]["backend"] == "ingest_turn"
     assert jobs["ingest_turn"]["enabled"] is True
     assert jobs["ingest_turn"]["enable_serve"] is True
+    assert jobs["ingest_trace"]["enabled"] is True
     assert jobs["episode_formation"]["backend"] == "episode_formation"
     assert jobs["episode_formation"]["enabled"] is True
 

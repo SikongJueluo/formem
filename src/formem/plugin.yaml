@@ -1,14 +1,18 @@
 # formem ReMe plugin manifest.
 #
-# Two backends: the `ingest_turn` HTTP job accepts the DSH v1 payload and
-# persists RawEvent evidence; `episode_formation` is the background job that
-# projects pending evidence into searchable EpisodeCandidate notes.
+# Evidence in: `ingest_turn` accepts the DSH v1 dialogue payload, `ingest_trace`
+# accepts the independent v1 execution-trace payload. Both only persist
+# evidence; neither waits for a model.
+#
+# Projections out: `episode_formation` projects every stored turn into a raw
+# candidate.
 #
 # `search_scoped` is the recall endpoint DSH calls instead of `/search`: it runs
 # the regular search step behind a scope step, so episode candidates outside the
 # requesting session's project are excluded before the search truncates.
 backends:
   ingest_turn: formem.jobs:IngestTurnJob
+  ingest_trace: formem.trace_job:IngestTraceJob
   episode_formation: formem.jobs:EpisodeFormationJob
   search_scope: formem.steps:SearchScopeStep
 
@@ -17,6 +21,11 @@ application_defaults:
     ingest_turn:
       backend: ingest_turn
       description: "Accept one DSH v1 /ingest_turn payload and persist its RawEvent evidence."
+      enabled: true
+      enable_serve: true
+    ingest_trace:
+      backend: ingest_trace
+      description: "Accept one DSH v1 /ingest_trace payload and persist its execution evidence."
       enabled: true
       enable_serve: true
     episode_formation:

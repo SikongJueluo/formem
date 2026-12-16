@@ -14,7 +14,14 @@ formem 是 ReMe 0.4.2.3 的 Python 插件，实现「原始证据 → 可检索�
   截断候选之前限定范围，再交给 ReMe 原生 `search_step` 排序取前 K 条。情景候选只在同一
   项目内自动召回；`digest/**` 这类非情景笔记保持原来的全工作区召回。
 
-本轮不做语义提炼、事实/偏好抽取、候选晋升、语义去重、Consolidator/dream、知识图谱或管理 UI。
+在项目隔离之后，Loop 6 增加了两件事：
+
+- **执行轨迹证据**：DSH 可选地把每轮可观察的工具调用（名称、参数、可观察结果、失败、脱敏标记）投递到独立端点 `POST /ingest_trace`，formem 原样不可变保存，不进索引、不进自动召回。
+- **Observer**：后台按「同项目、同会话、连续轮次」把对话与轨迹编成编号证据，调用 ReMe 命名模型 `components.as_llm.observer` 请求结构化情景，校验每条主张的出处、顺序与指认后写成 `status: formed` 的情景笔记；部分覆盖时另写 `status: residual` 的残篇。情景与残篇都进入索引后，被覆盖的那轮原文候选退出自动召回。Observer 默认关闭；历史材料只能先预览再确认补处理；每次模型调用记入账本，缺单价不显示零费用。
+
+完整启用方式、接口形状与限制见 [docs/notes/observer-operation.md](docs/notes/observer-operation.md)。
+
+本轮不做：客户端管理页（留给 Loop 7）、自动扫描全部历史、物理删除原始证据、跨项目推广知识、技能提炼、主动联想、Agent 评分。
 
 ## 结构
 
@@ -24,10 +31,15 @@ formem 是 ReMe 0.4.2.3 的 Python 插件，实现「原始证据 → 可检索�
 | `src/formem/jobs.py` | `ingest_turn` HTTP job 与 `episode_formation` 后台 job |
 | `src/formem/events.py` | v1 payload 校验、RawEvent、证据存储与冲突检测 |
 | `src/formem/candidate.py` | EpisodeCandidate 渲染与幂等写入 |
-| `src/formem/scope.py` | 目录归属判断与本次查询允许的笔记集合 |
+| `src/formem/scope.py` | 目录归属判断、允许的笔记集合、情景接替被覆盖原文 |
 | `src/formem/steps.py` | `search_scoped` 的范围步骤：在 `search_step` 之前写入路径过滤 |
 | `src/formem/atomic.py` | 原子文件写入 |
+| `src/formem/trace.py`、`trace_job.py` | 轨迹协议校验、不可变轨迹证据、`ingest_trace` job |
+| `src/formem/evidence.py`、`episode.py` | 证据编号、模型输出校验、情景/残篇渲染 |
+| `src/formem/observer.py`、`observer_api.py` | Observer 后台循环与五个服务端接口 |
+| `src/formem/state.py`、`usage.py` | 启用起点/重试/历史任务，逐次调用账本 |
 | `scripts/accept-episode-recall.py` | 真实两轮 DSH headless 召回 + 异步/幂等/证据隔离/延迟验收 |
+| `scripts/accept-observer.py`、`scripts/observer_probe.py` | Observer 隔离验收与回环模型端点 |
 | `docs/plans/20261214-memory-intelligence/` | 本轮闭环合同 |
 
 ## 按项目召回
@@ -92,6 +104,12 @@ ReMe 依赖合并进同一个 venv。
 ## 验收
 
 ```bash
+# Observer：隔离 ReMe + 回环模型端点，跑六组服务端场景（默认不调真实模型）
+uv run python scripts/accept-observer.py
+
+# Observer 真实语义：用 DeepSeek 跑「提议 A / 提议 B / 同意」固定样本，记录原始返回与校验结论
+uv run python scripts/accept-observer.py --real-model
+
 # 默认：自带隔离 ReMe 服务 + 真实 DSH headless 会话，跑七项隔离场景
 uv run python scripts/accept-episode-recall.py
 
@@ -116,6 +134,15 @@ uv run python scripts/accept-episode-recall.py \
   起算的近似值，两种口径不混用。
 - 无论成功失败都会清理本次写入的证据、候选与探针文件，并用不带范围的全局 `/search` 核对
   索引确实不再返回它们；清理失败以非零状态退出。`--keep-artifacts` 保留现场（隔离服务仍停止）。
+- Observer 验收同样自带隔离服务与回环模型端点，默认不调用真实模型；`--real-model` 用
+  DeepSeek 跑固定语义样本，`--with-dsh` 跑一次真实 DSH headless 会话（轨迹落盘 → 情景形成 →
+  范围检索召回）。清理同样「无法证明就报错」。
+
+2026-12-16 实测（本机隔离环境）：`pytest` 275 passed，ruff/pyright 无错误；
+`accept-observer.py` 84 项断言、29.07 秒、10 次回环模型请求；单独加 `--real-model`
+为 92 项断言、37.5 秒，单独加 `--with-dsh` 为 95 项断言、44.09 秒，两者同时为 98 项断言、50.17 秒；`accept-episode-recall.py --skip-llm` 36 项检查、14.31 秒；
+DSH 侧 `reme-trace-accept.mjs` 25 项断言、13.1 秒（真实会话投递 1 份轨迹、2 个调用，
+密钥形态被脱敏、原文未离开 DSH）。
 
 ## 部署
 

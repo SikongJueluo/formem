@@ -678,13 +678,24 @@ async def test_a_failed_residual_write_does_not_publish_a_new_episode(
 
     import formem.observer as observer_module
 
-    def always_fail(path: Path, content: str) -> bool:
-        del path, content
-        raise OSError("disk full")
+    real_create = observer_module.create_atomic
+    failing = {"now": True}
 
-    monkeypatch.setattr(observer_module, "create_atomic", always_fail)
+    def fail_residual_only(path: Path, content: str) -> bool:
+        if failing["now"] and "status: residual" in content:
+            raise OSError("disk full")
+        return real_create(path, content)
+
+    monkeypatch.setattr(observer_module, "create_atomic", fail_residual_only)
     assert await job.tick() == 0
 
-    assert _episodes(context) == []
+    assert [path for path in _episodes(context) if read_front_matter(path).get("status") == "formed"] == []
     state = StateStore.from_workspace(context.app_config.workspace_dir, context.app_config.metadata_dir).read()
     assert next(iter(state.attempts.values())).count == 1
+
+    failing["now"] = False
+    assert await job.tick() == 1
+    notes = _episodes(context)
+    formed = [path for path in notes if read_front_matter(path).get("status") == "formed"]
+    assert len(formed) == 1
+    assert len(notes) == 2, "the retry publishes the formed note and its residual"

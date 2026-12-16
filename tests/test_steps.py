@@ -49,7 +49,7 @@ class _NodeStore(BaseFileStore):
         raise AssertionError("the scope step must not search")
 
 
-def _node(path: str, **front_matter: str) -> FileNode:
+def _node(path: str, **front_matter: Any) -> FileNode:
     return FileNode(path=path, st_mtime=1.0, front_matter=FileFrontMatter(**front_matter))
 
 
@@ -66,6 +66,28 @@ def _candidate_file(workspace: Path, path: str, workspace_dir: Path) -> None:
         f"workspace: {workspace_dir}\n"
         "evidence_event_id: session-1:1\n"
         "schema_version: 1\n"
+        "---\n\nbody\n",
+        encoding="utf-8",
+    )
+
+
+def _formed_file(workspace: Path, path: str, workspace_dir: Path, residuals: tuple[str, ...] = ()) -> None:
+    """Write one formed episode with the coverage the recall switch reads."""
+    target = workspace / path
+    target.parent.mkdir(parents=True, exist_ok=True)
+    residual_lines = "".join(f"  - {item}\n" for item in residuals)
+    target.write_text(
+        "---\n"
+        "name: Episode session-1 turns 1-2\n"
+        "description: probe\n"
+        "kind: episode\n"
+        "status: formed\n"
+        f"workspace: {workspace_dir}\n"
+        "schema_version: 2\n"
+        "covered:\n"
+        "  - event_id: session-1:1\n"
+        "    messages: [0, 1]\n"
+        f"residual_paths:\n{residual_lines}"
         "---\n\nbody\n",
         encoding="utf-8",
     )
@@ -113,6 +135,8 @@ async def test_scope_step_publishes_the_admissible_paths(tmp_path: Path, app_con
         "owner": f"repo:{own}",
         "episodes": 2,
         "included": 1,
+        "covered_excluded": 0,
+        "residuals": 0,
     }
     assert context.response.success is True
 
@@ -137,6 +161,8 @@ async def test_scope_step_without_a_directory_admits_only_non_episode_notes(
         "owner": None,
         "episodes": 1,
         "included": 0,
+        "covered_excluded": 0,
+        "residuals": 0,
     }
 
 
@@ -321,4 +347,71 @@ async def test_unusable_workspaces_do_not_fail_the_query(
         "owner": f"repo:{own}",
         "episodes": 5,
         "included": 1,
+        "covered_excluded": 0,
+        "residuals": 0,
     }
+
+
+async def test_a_formed_episode_hides_the_raw_candidate_it_covers(
+    tmp_path: Path,
+    app_context: ApplicationContext,
+) -> None:
+    own, _ = _repos(tmp_path)
+    _formed_file(Path(app_context.app_config.workspace_dir), "daily/2026-12-14/episode-formed00000000.md", own)
+    context = await _run(
+        app_context,
+        cwd=str(own),
+        nodes=[
+            _node("daily/2026-12-14/episode-raw000000000000.md", kind="episode", workspace=str(own), status="candidate", evidence_event_id="session-1:1"),
+            _node("daily/2026-12-14/episode-formed00000000.md", kind="episode", workspace=str(own), status="formed", covered=[{"event_id": "session-1:1"}]),
+        ],
+    )
+
+    assert context["search_filter"] == {"paths": ["daily/2026-12-14/episode-formed00000000.md"]}
+    assert context.response.metadata["scope"]["covered_excluded"] == 1
+
+
+async def test_a_partial_episode_keeps_the_raw_candidate_until_its_residual_is_indexed(
+    tmp_path: Path,
+    app_context: ApplicationContext,
+) -> None:
+    own, _ = _repos(tmp_path)
+    residual = "daily/2026-12-14/episode-rest000000000.md"
+    _formed_file(Path(app_context.app_config.workspace_dir), "daily/2026-12-14/episode-formed00000000.md", own, residuals=(residual,))
+    nodes = [
+        _node("daily/2026-12-14/episode-raw000000000000.md", kind="episode", workspace=str(own), status="candidate", evidence_event_id="session-1:1"),
+        _node("daily/2026-12-14/episode-formed00000000.md", kind="episode", workspace=str(own)),
+        _node(residual, kind="episode", workspace=str(own), status="residual", evidence_event_id="session-1:1"),
+    ]
+
+    context = await _run(app_context, cwd=str(own), nodes=nodes)
+
+    assert context["search_filter"] == {
+        "paths": ["daily/2026-12-14/episode-formed00000000.md", residual],
+    }
+    assert context.response.metadata["scope"]["covered_excluded"] == 1
+    assert context.response.metadata["scope"]["residuals"] == 1
+
+
+async def test_an_unindexed_residual_keeps_the_raw_candidate_recallable(
+    tmp_path: Path,
+    app_context: ApplicationContext,
+) -> None:
+    own, _ = _repos(tmp_path)
+    _formed_file(Path(app_context.app_config.workspace_dir), "daily/2026-12-14/episode-formed00000000.md", own, residuals=("daily/2026-12-14/episode-rest000000000.md",))
+    context = await _run(
+        app_context,
+        cwd=str(own),
+        nodes=[
+            _node("daily/2026-12-14/episode-raw000000000000.md", kind="episode", workspace=str(own), status="candidate", evidence_event_id="session-1:1"),
+            _node("daily/2026-12-14/episode-formed00000000.md", kind="episode", workspace=str(own)),
+        ],
+    )
+
+    assert context["search_filter"] == {
+        "paths": [
+            "daily/2026-12-14/episode-raw000000000000.md",
+            "daily/2026-12-14/episode-formed00000000.md",
+        ],
+    }
+    assert context.response.metadata["scope"]["covered_excluded"] == 0

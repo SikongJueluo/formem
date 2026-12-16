@@ -15,8 +15,25 @@ def _repo(root: Path) -> Path:
     return plugin
 
 
-def _note(path: str, *, kind: str = "episode", workspace: str = "") -> IndexedNote:
-    return IndexedNote(path=path, kind=kind, workspace=workspace)
+def _note(
+    path: str,
+    *,
+    kind: str = "episode",
+    workspace: str = "",
+    status: str = "",
+    evidence_event_id: str | None = None,
+    covered: tuple[str, ...] = (),
+    residuals: tuple[str, ...] = (),
+) -> IndexedNote:
+    return IndexedNote(
+        path=path,
+        kind=kind,
+        workspace=workspace,
+        status=status,
+        evidence_event_id=evidence_event_id,
+        covered_events=covered,
+        residual_paths=residuals,
+    )
 
 
 def test_repository_owns_its_root_and_every_subdirectory(tmp_path: Path) -> None:
@@ -98,6 +115,8 @@ def test_other_projects_are_excluded_before_ranking(tmp_path: Path) -> None:
         "owner": f"repo:{tmp_path / 'formem'}",
         "episodes": 2,
         "included": 1,
+        "covered_excluded": 0,
+        "residuals": 0,
     }
 
 
@@ -173,3 +192,80 @@ def test_candidate_layout_recognises_only_dated_episode_notes() -> None:
     assert not is_candidate_layout("daily/2026-12-14/nested/episode-x.md", "daily")
     assert not is_candidate_layout("digest/2026-12-14/episode-x.md", "daily")
     assert not is_candidate_layout("daily/2026-12-14/episode-x.txt", "daily")
+
+
+def test_a_complete_episode_takes_over_the_raw_candidate(tmp_path: Path) -> None:
+    repo = _repo(tmp_path / "formem")
+    notes = [
+        _note("daily/1/episode-raw000000000000.md", workspace=str(repo), status="candidate", evidence_event_id="session-1:3"),
+        _note(
+            "daily/1/episode-formed00000000.md",
+            workspace=str(repo),
+            status="formed",
+            covered=("session-1:3",),
+        ),
+    ]
+
+    scope = scope_notes(notes, str(repo))
+
+    assert scope.paths == ("daily/1/episode-formed00000000.md",)
+    assert scope.covered_excluded == 1
+
+
+def test_the_raw_candidate_stays_until_its_residual_note_is_indexed(tmp_path: Path) -> None:
+    repo = _repo(tmp_path / "formem")
+    formed = "daily/1/episode-formed00000000.md"
+    notes = [
+        _note("daily/1/episode-raw000000000000.md", workspace=str(repo), status="candidate", evidence_event_id="session-1:3"),
+        _note(formed, workspace=str(repo), status="formed", covered=("session-1:3",), residuals=("daily/1/episode-rest000000000.md",)),
+    ]
+
+    scope = scope_notes(notes, str(repo))
+
+    assert scope.paths == ("daily/1/episode-raw000000000000.md", formed)
+    assert scope.covered_excluded == 0
+
+
+def test_the_residual_note_completes_the_handover(tmp_path: Path) -> None:
+    repo = _repo(tmp_path / "formem")
+    formed = "daily/1/episode-formed00000000.md"
+    residual = "daily/1/episode-rest000000000.md"
+    notes = [
+        _note("daily/1/episode-raw000000000000.md", workspace=str(repo), status="candidate", evidence_event_id="session-1:3"),
+        _note(formed, workspace=str(repo), status="formed", covered=("session-1:3",), residuals=(residual,)),
+        _note(residual, workspace=str(repo), status="residual", evidence_event_id="session-1:3"),
+    ]
+
+    scope = scope_notes(notes, str(repo))
+
+    assert scope.paths == (formed, residual)
+    assert scope.covered_excluded == 1
+    assert scope.residuals == 1
+
+
+def test_another_projects_episode_cannot_hide_this_projects_candidate(tmp_path: Path) -> None:
+    own = _repo(tmp_path / "formem")
+    other = _repo(tmp_path / "dsh-extensions")
+    notes = [
+        _note("daily/1/episode-raw000000000000.md", workspace=str(own), status="candidate", evidence_event_id="session-1:3"),
+        _note("daily/1/episode-other00000000.md", workspace=str(other), status="formed", covered=("session-1:3",)),
+    ]
+
+    scope = scope_notes(notes, str(own))
+
+    assert scope.paths == ("daily/1/episode-raw000000000000.md",)
+    assert scope.covered_excluded == 0
+
+
+def test_an_episode_only_hides_the_events_it_covers(tmp_path: Path) -> None:
+    repo = _repo(tmp_path / "formem")
+    notes = [
+        _note("daily/1/episode-raw-one000000000.md", workspace=str(repo), status="candidate", evidence_event_id="session-1:3"),
+        _note("daily/1/episode-raw-two000000000.md", workspace=str(repo), status="candidate", evidence_event_id="session-1:4"),
+        _note("daily/1/episode-formed00000000.md", workspace=str(repo), status="formed", covered=("session-1:3",)),
+    ]
+
+    scope = scope_notes(notes, str(repo))
+
+    assert scope.paths == ("daily/1/episode-raw-two000000000.md", "daily/1/episode-formed00000000.md")
+    assert scope.covered_excluded == 1

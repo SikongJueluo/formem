@@ -15,7 +15,14 @@ from reme.schema import FileNode
 from reme.steps.base_step import BaseStep
 
 from .candidate import read_front_matter
-from .scope import EPISODE_KIND, IndexedNote, is_candidate_layout, scope_notes
+from .scope import (
+    EPISODE_KIND,
+    IndexedNote,
+    covered_event_ids,
+    is_candidate_layout,
+    scope_notes,
+    text_paths,
+)
 
 
 class SearchScopeStep(BaseStep):
@@ -33,7 +40,7 @@ class SearchScopeStep(BaseStep):
         context.response.metadata["scope"] = scope.receipt(cwd)
         self.logger.info(
             f"[{self.name}] scope owner={scope.owner} episodes={scope.episodes} "
-            f"included={scope.included} paths={len(scope.paths)}",
+            f"included={scope.included} covered_excluded={scope.covered_excluded} paths={len(scope.paths)}",
         )
 
 
@@ -47,10 +54,29 @@ def _note(node: FileNode, *, workspace_root: Path, daily_dir: str) -> IndexedNot
     extra = node.front_matter.model_extra or {}
     kind = _text(extra.get("kind")).strip()
     workspace = _text(extra.get("workspace"))
-    if (not kind and Path(node.path).name.startswith("episode-")) or (kind == EPISODE_KIND and not workspace):
+    status = _text(extra.get("status")).strip()
+    evidence_event_id = _text(extra.get("evidence_event_id")).strip() or None
+    covered = covered_event_ids(extra.get("covered"))
+    residuals = text_paths(extra.get("residual_paths"))
+    truncated = (not kind and Path(node.path).name.startswith("episode-")) or (
+        kind == EPISODE_KIND and (not workspace or not status)
+    )
+    if truncated:
         header = read_front_matter(workspace_root / node.path)
         kind = kind or _text(header.get("kind")).strip()
         workspace = workspace or _text(header.get("workspace"))
+        status = status or _text(header.get("status")).strip()
+        evidence_event_id = evidence_event_id or (_text(header.get("evidence_event_id")).strip() or None)
+        covered = covered or covered_event_ids(header.get("covered"))
+        residuals = residuals or text_paths(header.get("residual_paths"))
         if not kind and is_candidate_layout(node.path, daily_dir):
             kind = EPISODE_KIND
-    return IndexedNote(path=node.path, kind=kind, workspace=workspace)
+    return IndexedNote(
+        path=node.path,
+        kind=kind,
+        workspace=workspace,
+        status=status,
+        evidence_event_id=evidence_event_id,
+        covered_events=covered,
+        residual_paths=residuals,
+    )

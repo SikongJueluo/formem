@@ -5,16 +5,29 @@
 # evidence; neither waits for a model.
 #
 # Projections out: `episode_formation` projects every stored turn into a raw
-# candidate.
+# candidate, `observer_formation` asks the named Observer model to form a
+# traceable episode from one project's consecutive turns. The Observer is off by
+# default and only calls a model when `components.as_llm.observer` is declared.
 #
 # `search_scoped` is the recall endpoint DSH calls instead of `/search`: it runs
-# the regular search step behind a scope step, so episode candidates outside the
-# requesting session's project are excluded before the search truncates.
+# the regular search step behind a scope step, so episodes outside the requesting
+# session's project are excluded before the search truncates, and a raw candidate
+# leaves the view once a formed episode plus its residual notes are indexed.
+#
+# `observer_status`, `observer_usage` and the three `observer_history_*` jobs are
+# the server-side surface Loop 7 will call from the DSH client. They never
+# return raw evidence and never call a model.
 backends:
   ingest_turn: formem.jobs:IngestTurnJob
   ingest_trace: formem.trace_job:IngestTraceJob
   episode_formation: formem.jobs:EpisodeFormationJob
+  observer_formation: formem.observer:ObserverFormationJob
   search_scope: formem.steps:SearchScopeStep
+  observer_status: formem.observer_api:ObserverStatusJob
+  observer_usage: formem.observer_api:ObserverUsageJob
+  observer_history_preview: formem.observer_api:ObserverHistoryPreviewJob
+  observer_history_confirm: formem.observer_api:ObserverHistoryConfirmJob
+  observer_history_status: formem.observer_api:ObserverHistoryStatusJob
 
 application_defaults:
   jobs:
@@ -34,10 +47,30 @@ application_defaults:
       enabled: true
       enable_serve: false
       poll_interval: 1.0
+    observer_formation:
+      backend: observer_formation
+      description: >-
+        Form traceable episodes from one project's consecutive evidence with the
+        named Observer model. Off by default; no model call happens unless
+        components.as_llm.observer is declared.
+      enabled: false
+      enable_serve: false
+      poll_interval: 5.0
+      max_events: 6
+      max_attempts: 3
+      retry_cooldown: 300.0
+      model_timeout: 180.0
+      # Optional per-model prices for cost estimates. A model without a price
+      # reports tokens only; its cost is never shown as zero.
+      # pricing:
+      #   deepseek-v4-pro:
+      #     currency: USD
+      #     input_per_million: 0
+      #     output_per_million: 0
     search_scoped:
       backend: base
       description: >-
-        Hybrid workspace search for automatic recall: episode candidates are
+        Hybrid workspace search for automatic recall: episode notes are
         restricted to the requesting session's project, other notes are not.
       enabled: true
       enable_serve: true
@@ -67,3 +100,28 @@ application_defaults:
         # and a linked episode from another project would bypass the scope.
         - backend: search_step
           expand_links: false
+    observer_status:
+      backend: observer_status
+      description: "Report Observer availability, start point, backlog, episodes and usage."
+      enabled: true
+      enable_serve: true
+    observer_usage:
+      backend: observer_usage
+      description: "Aggregate recorded model usage; unknown cost stays unknown."
+      enabled: true
+      enable_serve: true
+    observer_history_preview:
+      backend: observer_history_preview
+      description: "Count one explicit history scope locally; reserve nothing."
+      enabled: true
+      enable_serve: true
+    observer_history_confirm:
+      backend: observer_history_confirm
+      description: "Turn one stored preview into a history task; repeated confirms deduplicate."
+      enabled: true
+      enable_serve: true
+    observer_history_status:
+      backend: observer_history_status
+      description: "Report one history task's progress and its recorded usage."
+      enabled: true
+      enable_serve: true

@@ -13,7 +13,7 @@ import asyncio
 import time
 import uuid
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -24,9 +24,10 @@ from reme.components.as_llm import BaseAsLLM
 from reme.components.job import BackgroundJob
 from reme.schema import Response
 
-from .atomic import create_atomic
+from .atomic import create_atomic, replace_atomic
 from .episode import (
     EPISODE_SCHEMA,
+    EpisodeContent,
     InvalidEpisode,
     episode_path,
     render_episode,
@@ -36,7 +37,7 @@ from .episode import (
     validate_episode,
 )
 from .events import EventStore, RawEvent
-from .evidence import EvidenceBatch, Fragment, select_batch
+from .evidence import DIALOGUE, EvidenceBatch, Fragment, select_batch
 from .state import HistoryTask, ObserverState, StateStore, ensure_started
 from .trace import TraceRecord, TraceStore, TraceView, merge_records
 from .usage import UsageLedger, UsageRecord
@@ -104,13 +105,26 @@ def render_prompt(batch: EvidenceBatch, *, max_fragment_chars: int, max_chars: i
         "- 只能依据下面编号的证据；不得引用列表外的编号，不得用常识补全。",
         "- 事实、推断、联想分开写；证据里没有出现过的“预期”不要补。",
         "- 用户短答（如「同意」）必须结合上下文判断它在回应哪一条提议；指代不明时把 confirmed 记为 false。",
+        "- 短答紧邻前一条提议时，确认对象就是那条提议：肯定短答记 confirmed=true，否定短答记 false。",
+        "- 证据里每条提议都要单独给出一条 decision；用户短答紧邻的那条提议必须单独列出，不能只用 inference 概括。",
+        "- decision 的 proposal 必须引用提议原文所在的那条证据编号，不能拿相邻的别条提议代替。",
+        "- problem、conditions、steps 等字段必须是含 text 与 evidence 的对象；不要返回裸字符串。",
         "- quotes 只放证据里能原文找到的片段；每个字段的 evidence 都要引用编号。",
         "- 工具调用成功只说明这次调用成功，不要据此断言任务已经成功。",
         "- 标注「已截断」「已脱敏」「结果缺失」的材料不要臆测其内容。",
+        "- 标为「背景」的证据来自此前已经形成的情景。只有本批新材料延续同一个问题时，才引用背景编号，并说明先后做法为什么改变；如果新材料是另一个问题，就不要引用背景编号，只写本批新增的部分。",
+        "- 背景存在时，如果用户的后续发言是在修正或继续上一轮的做法，problem 或经过里必须至少引用一个背景编号；只有确实换了问题时才完全不引用背景。",
         f"- 本批范围：项目 {batch.project}，会话 {batch.session_id}，轮次 {batch.turns[0]}-{batch.turns[-1]}。",
         "",
         "证据：",
     ]
+    if batch.continues:
+        between = lines.index("证据：") - 1
+        lines.insert(
+            between,
+            f"- 第 {batch.prior_events[0].turn}-{batch.prior_events[-1].turn} 轮是上一份情景的背景，"
+            f"第 {batch.new_events[0].turn} 轮起是本批新增。",
+        )
     if batch.omitted_traces:
         lines.append(f"- 另有 {len(batch.omitted_traces)} 份轨迹因归属无法确认，未纳入本批。")
     total = sum(len(line) + 1 for line in lines)
@@ -235,9 +249,17 @@ class ObserverFormationJob(BackgroundJob):
         traces: Sequence[TraceView],
     ) -> EvidenceBatch | None:
         skip = set(state.processed)
+        episode_of = {event_id: item.episode for event_id, item in state.processed.items() if item.episode}
         now = _now()
         for _ in range(_MAX_SKIPPED_IN_SELECTION):
-            batch = select_batch(events, traces, processed=skip, since=state.enabled_at, max_events=self.max_events)
+            batch = select_batch(
+                events,
+                traces,
+                processed=skip,
+                since=state.enabled_at,
+                max_events=self.max_events,
+                episode_of=episode_of,
+            )
             if batch is None:
                 return None
             if not state.retry_blocked(batch.key, now=now):
@@ -269,6 +291,7 @@ class ObserverFormationJob(BackgroundJob):
             processed=state.processed,
             since=None,
             max_events=self.max_events,
+            with_context=False,
         )
         if batch is None:
             await asyncio.to_thread(self._settle_task, state_store, task, existing={event.event_id for event in selected})
@@ -323,14 +346,19 @@ class ObserverFormationJob(BackgroundJob):
             await asyncio.to_thread(self._mark_insufficient, state_store, batch, task)
             self.logger.info(f"[{self.name}] batch had no publishable episode batch={batch.key}")
             return False
+        publish_batch, publish_content = _publication_view(content, batch)
+        prior_residuals = (
+            _previous_residuals(state, publish_batch.prior_episode) if publish_batch.continues else ()
+        )
         try:
             formed_path, residuals, created = await asyncio.to_thread(
                 self._publish,
                 config,
-                batch,
-                content,
+                publish_batch,
+                publish_content,
                 binding,
                 run.call_id,
+                prior_residuals,
             )
         except OSError as error:
             self.logger.error(f"[{self.name}] publish failed batch={batch.key}: {error}")
@@ -346,19 +374,19 @@ class ObserverFormationJob(BackgroundJob):
         await asyncio.to_thread(
             self._mark_formed,
             state_store,
-            batch,
+            publish_batch,
             task,
             formed_path,
             residuals,
             created,
             run.call_id,
-            len(content.rejected),
+            len(publish_content.rejected),
         )
-        for reason in content.rejected:
+        for reason in publish_content.rejected:
             self.logger.info(f"[{self.name}] dropped claim: {reason}")
         self.logger.info(
-            f"[{self.name}] formed episode path={formed_path} created={created} "
-            f"batch={batch.key} residuals={len(residuals)}",
+            f"[{self.name}] formed episode path={formed_path} created={created} continued={publish_batch.continues} "
+            f"batch={publish_batch.key} residuals={len(residuals)}",
         )
         return True
 
@@ -515,11 +543,21 @@ class ObserverFormationJob(BackgroundJob):
         self,
         config: Any,
         batch: EvidenceBatch,
-        content: Any,
+        content: EpisodeContent,
         binding: ModelBinding,
         usage_id: str,
+        prior_residuals: tuple[str, ...] = (),
     ) -> tuple[str, tuple[str, ...], bool]:
+        """Publish one episode: a new note, or a continuation replacing the old one.
+
+        A continuation keeps the previous note's path and rewrites it with the
+        union of the background and the new turn, so recall still finds exactly
+        one note for the problem. Its earlier residual notes stay valid; only
+        the new turns can add residual notes here.
+        """
         workspace = Path(config.workspace_dir)
+        if batch.continues:
+            return self._publish_continuation(workspace, config, batch, content, binding, usage_id, prior_residuals)
         formed_rel = episode_path(batch, config.daily_dir, config.timezone)
         remaining = uncovered(content, batch)
         residuals = tuple(
@@ -542,6 +580,42 @@ class ObserverFormationJob(BackgroundJob):
             text = render_residual(event, remaining[event.event_id], project=batch.project, formed_path=formed_rel)
             create_atomic(workspace / residual_rel, text)
         return formed_rel, residuals, created
+
+    def _publish_continuation(
+        self,
+        workspace: Path,
+        config: Any,
+        batch: EvidenceBatch,
+        content: EpisodeContent,
+        binding: ModelBinding,
+        usage_id: str,
+        prior_residuals: tuple[str, ...],
+    ) -> tuple[str, tuple[str, ...], bool]:
+        formed_rel = batch.prior_episode
+        if formed_rel is None:
+            raise ValueError("a continuation needs the episode it extends")
+        remaining = uncovered(content, batch)
+        new_residuals = tuple(
+            residual_path(batch, event, config.daily_dir, config.timezone)
+            for event in batch.new_events
+            if event.event_id in remaining
+        )
+        residuals = prior_residuals + new_residuals
+        rendered = render_episode(
+            content,
+            batch,
+            model=binding.model,
+            usage_id=usage_id,
+            residual_paths=residuals,
+        )
+        replace_atomic(workspace / formed_rel, rendered)
+        for event, residual_rel in zip(
+            [event for event in batch.new_events if event.event_id in remaining],
+            new_residuals,
+        ):
+            text = render_residual(event, remaining[event.event_id], project=batch.project, formed_path=formed_rel)
+            create_atomic(workspace / residual_rel, text)
+        return formed_rel, residuals, False
 
     def _app_config(self) -> Any:
         if self.app_context is None:
@@ -573,9 +647,99 @@ def _publishable(content: Any) -> bool:
     return bool(content.steps or content.facts or content.decisions or content.conditions)
 
 
+def _publication_view(content: EpisodeContent, batch: EvidenceBatch) -> tuple[EvidenceBatch, EpisodeContent]:
+    """Keep the background only when the draft actually continues it.
+
+    A draft that cites no background fragment is treated as a separate episode:
+    the background is dropped before publishing, so a later question in the same
+    session cannot silently inherit the earlier episode's coverage.
+    """
+    if not batch.continues or _uses_prior(content, batch):
+        return batch, content
+    narrowed = _narrow(batch)
+    return narrowed, _remap(content, batch, narrowed)
+
+
+def _uses_prior(content: EpisodeContent, batch: EvidenceBatch) -> bool:
+    return any(
+        (fragment := batch.resolve(number)) is not None and fragment.prior for number in content.used_refs()
+    )
+
+
+def _narrow(batch: EvidenceBatch) -> EvidenceBatch:
+    """The batch without its background, renumbered as if it was never sent."""
+    keep = batch.new_events
+    event_ids = {event.event_id for event in keep}
+    turns = {event.turn for event in keep}
+    fragments: list[Fragment] = []
+    for fragment in batch.fragments:
+        if fragment.kind == DIALOGUE:
+            if fragment.event_id not in event_ids:
+                continue
+        elif fragment.turn not in turns:
+            continue
+        fragments.append(replace(fragment, number=len(fragments) + 1))
+    return EvidenceBatch(
+        project=batch.project,
+        session_id=batch.session_id,
+        cwd=batch.cwd,
+        events=keep,
+        traces=tuple(view for view in batch.traces if view.turn in turns),
+        fragments=tuple(fragments),
+        omitted_traces=batch.omitted_traces,
+    )
+
+
+def _remap(content: EpisodeContent, before: EvidenceBatch, after: EvidenceBatch) -> EpisodeContent:
+    """Move the draft's citations from the full batch to the narrowed one."""
+    numbering = {_fragment_identity(fragment): fragment.number for fragment in after.fragments}
+
+    def refs(numbers: tuple[int, ...]) -> tuple[int, ...]:
+        mapped: list[int] = []
+        for number in numbers:
+            fragment = before.resolve(number)
+            new_number = None if fragment is None else numbering.get(_fragment_identity(fragment))
+            if new_number is not None:
+                mapped.append(new_number)
+        return tuple(mapped)
+
+    return EpisodeContent(
+        problem=replace(content.problem, refs=refs(content.problem.refs)),
+        conditions=tuple(replace(claim, refs=refs(claim.refs)) for claim in content.conditions),
+        steps=tuple(replace(step, refs=refs(step.refs)) for step in content.steps),
+        outcome=content.outcome,
+        facts=tuple(replace(claim, refs=refs(claim.refs)) for claim in content.facts),
+        decisions=tuple(replace(decision, refs=refs(decision.refs)) for decision in content.decisions),
+        inferences=tuple(replace(inference, refs=refs(inference.refs)) for inference in content.inferences),
+        associations=tuple(replace(claim, refs=refs(claim.refs)) for claim in content.associations),
+        notes=content.notes,
+        rejected=content.rejected,
+    )
+
+
+def _fragment_identity(fragment: Fragment) -> tuple[object, ...]:
+    if fragment.kind == DIALOGUE:
+        return (fragment.kind, fragment.event_id, fragment.index)
+    return (fragment.kind, fragment.turn, fragment.call_id)
+
+
+def _previous_residuals(state: ObserverState, episode: str | None) -> tuple[str, ...]:
+    """The residual notes the episode being extended already referenced."""
+    if episode is None:
+        return ()
+    candidates = [
+        tuple(item for item in entry.get("residuals") or () if isinstance(item, str))
+        for entry in state.formed.values()
+        if entry.get("episode") == episode
+    ]
+    return max(candidates, key=len) if candidates else ()
+
+
 def _fragment_line(fragment: Fragment, limit: int) -> str:
     header = f"[{fragment.number}] 第{fragment.turn}轮"
     flags = []
+    if fragment.prior:
+        flags.append("背景")
     if fragment.truncated:
         flags.append("已截断")
     if fragment.redactions:

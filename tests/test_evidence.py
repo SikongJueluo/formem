@@ -151,3 +151,108 @@ def test_a_trace_from_another_project_is_omitted(tmp_path: Path) -> None:
     assert batch.traces == ()
     assert batch.omitted_traces == ("session-1:3",)
     assert all(fragment.kind == DIALOGUE for fragment in batch.fragments)
+
+
+def test_select_batch_prepends_the_previous_episode_as_background(tmp_path: Path) -> None:
+    cwd = repo(tmp_path)
+    first = make_event(cwd, turn=1)
+    second = make_event(cwd, turn=2, messages=(("user", "换成正确目录"),))
+    episode = "daily/2026-12-16/episode-abc.md"
+
+    batch = select_batch(
+        [first, second],
+        [],
+        processed={first.event_id},
+        since=START,
+        episode_of={first.event_id: episode},
+    )
+
+    assert batch is not None
+    assert batch.turns == (1, 2)
+    assert batch.continues is True
+    assert batch.prior_episode == episode
+    assert [event.event_id for event in batch.prior_events] == [first.event_id]
+    assert [event.event_id for event in batch.new_events] == [second.event_id]
+    assert [fragment.token for fragment in batch.fragments] == ["E1", "E2", "E3"]
+    assert [fragment.prior for fragment in batch.fragments] == [True, True, False]
+
+
+def test_a_missing_turn_breaks_the_background_chain(tmp_path: Path) -> None:
+    cwd = repo(tmp_path)
+    first = make_event(cwd, turn=1)
+    third = make_event(cwd, turn=3)
+    episode = "daily/2026-12-16/episode-abc.md"
+
+    batch = select_batch(
+        [first, third],
+        [],
+        processed={first.event_id},
+        since=START,
+        episode_of={first.event_id: episode},
+    )
+
+    assert batch is not None
+    assert batch.turns == (3,)
+    assert batch.continues is False
+    assert batch.prior_episode is None
+
+
+def test_background_from_two_episodes_is_not_mixed(tmp_path: Path) -> None:
+    cwd = repo(tmp_path)
+    first = make_event(cwd, turn=1)
+    second = make_event(cwd, turn=2)
+    third = make_event(cwd, turn=3)
+
+    batch = select_batch(
+        [first, second, third],
+        [],
+        processed={first.event_id, second.event_id},
+        since=START,
+        episode_of={
+            first.event_id: "daily/2026-12-16/episode-one.md",
+            second.event_id: "daily/2026-12-16/episode-two.md",
+        },
+    )
+
+    assert batch is not None
+    assert batch.turns == (3,)
+    assert batch.continues is False
+
+
+def test_background_from_another_project_is_not_attached(tmp_path: Path) -> None:
+    own = repo(tmp_path)
+    foreign = tmp_path / "foreign"
+    (foreign / ".jj").mkdir(parents=True)
+    first = make_event(str(foreign), turn=1)
+    second = make_event(own, turn=2)
+
+    batch = select_batch(
+        [first, second],
+        [],
+        processed={first.event_id},
+        since=START,
+        episode_of={first.event_id: "daily/2026-12-16/episode-abc.md"},
+    )
+
+    assert batch is not None
+    assert batch.turns == (2,)
+    assert batch.continues is False
+
+
+def test_history_selection_never_attaches_background(tmp_path: Path) -> None:
+    cwd = repo(tmp_path)
+    first = make_event(cwd, turn=1)
+    second = make_event(cwd, turn=2)
+
+    batch = select_batch(
+        [first, second],
+        [],
+        processed={first.event_id},
+        since=START,
+        episode_of={first.event_id: "daily/2026-12-16/episode-abc.md"},
+        with_context=False,
+    )
+
+    assert batch is not None
+    assert batch.turns == (2,)
+    assert batch.continues is False

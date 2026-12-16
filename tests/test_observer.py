@@ -508,3 +508,101 @@ async def test_a_history_task_without_traces_ignores_later_traces(tmp_path: Path
 
     prompt = _prompt_text(model)
     assert "arrived-after-preview" not in prompt
+
+
+def _turns_of(path: Path) -> list[int]:
+    turns = read_front_matter(path).get("turns") or []
+    return [int(turn) for turn in turns]
+
+
+def _covered_of(path: Path) -> set[str]:
+    covered = read_front_matter(path).get("covered") or []
+    return {entry["event_id"] for entry in covered if isinstance(entry, dict) and entry.get("event_id")}
+
+
+async def _form_first_turn(context: ApplicationContext, repo: Path) -> Path:
+    """Drive two ticks so turn 1 is formed by the automatic loop."""
+    model = FakeModel(_draft())
+    job = _job(context, model)
+    _save(context, repo, turn=1, messages=[("user", "查一下目录"), ("assistant", "先看错目录")])
+    assert await job.tick() == 0
+    assert await job.tick() == 1
+    [note] = _episodes(context)
+    return note
+
+
+async def test_a_later_turn_extends_the_previous_episode(tmp_path: Path) -> None:
+    context = _context(tmp_path)
+    repo = _repo(tmp_path)
+    note = await _form_first_turn(context, repo)
+    assert _turns_of(note) == [1]
+
+    model = FakeModel(
+        {
+            "problem": {"text": "要在正确目录里找到随机文件", "evidence": [1, 3]},
+            "conditions": [],
+            "steps": [
+                {"kind": "attempt", "text": "先查错目录", "evidence": [2]},
+                {"kind": "observation", "text": "换成正确目录后找到文件", "evidence": [4]},
+            ],
+            "outcome": "resolved",
+            "facts": [],
+            "decisions": [],
+            "inferences": [],
+            "associations": [],
+        }
+    )
+    job = _job(context, model)
+    _save(context, repo, turn=2, messages=[("user", "换正确目录再看看"), ("assistant", "找到文件了")])
+
+    assert await job.tick() == 1
+
+    [extended] = _episodes(context)
+    assert extended == note, "the continuation replaces the same note"
+    assert _turns_of(extended) == [1, 2]
+    assert _covered_of(extended) == {"session-1:1", "session-1:2"}
+    body = extended.read_text(encoding="utf-8")
+    assert "先查错目录" in body
+    assert "换成正确目录后找到文件" in body
+    assert "[E1]" in body and "[E4]" in body
+    prompt = "\n".join(
+        block.text
+        for message in model.requests[-1]
+        for block in getattr(message, "content", [])
+        if hasattr(block, "text")
+    )
+    assert "背景" in prompt
+
+
+async def test_an_unrelated_later_turn_gets_its_own_episode(tmp_path: Path) -> None:
+    context = _context(tmp_path)
+    repo = _repo(tmp_path)
+    first = await _form_first_turn(context, repo)
+    before = first.read_text(encoding="utf-8")
+
+    model = FakeModel(
+        {
+            "problem": {"text": "缓存怎么清", "evidence": [3]},
+            "conditions": [],
+            "steps": [{"kind": "attempt", "text": "删除 cache 目录", "evidence": [4]}],
+            "outcome": "resolved",
+            "facts": [],
+            "decisions": [],
+            "inferences": [],
+            "associations": [],
+        }
+    )
+    job = _job(context, model)
+    _save(context, repo, turn=2, messages=[("user", "换个问题：缓存怎么清"), ("assistant", "删除 cache 目录")])
+
+    assert await job.tick() == 1
+
+    notes = _episodes(context)
+    assert len(notes) == 2, "a different question must not be merged into the earlier episode"
+    assert first.read_text(encoding="utf-8") == before, "the earlier episode stays untouched"
+    unrelated = next(note for note in notes if note != first)
+    assert _turns_of(unrelated) == [2]
+    assert _covered_of(unrelated) == {"session-1:2"}
+    unrelated_body = unrelated.read_text(encoding="utf-8")
+    assert "删除 cache 目录" in unrelated_body
+    assert "查一下目录" not in unrelated_body

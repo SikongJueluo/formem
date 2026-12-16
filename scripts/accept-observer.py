@@ -24,6 +24,7 @@ import argparse
 import hashlib
 import json
 import os
+import re
 import shutil
 import signal
 import socket
@@ -33,6 +34,7 @@ import tempfile
 import time
 import urllib.error
 import urllib.request
+import uuid
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -178,6 +180,14 @@ class RecordingProxy:
 
 class AcceptanceError(RuntimeError):
     """One acceptance assertion failed."""
+
+
+class RealSemanticError(AcceptanceError):
+    """The real model was run but did not meet the fixed semantic expectation."""
+
+    def __init__(self, message: str, *, details: dict[str, Any]) -> None:
+        super().__init__(message)
+        self.details = details
 
 
 _CHECKS = 0
@@ -532,6 +542,52 @@ def note_header(path: Path) -> dict[str, Any]:
     return {}
 
 
+def decision_pairs(body: str) -> list[tuple[tuple[str, ...], str]]:
+    """Pair each rendered ``- 提议：`` line with the ``确认：`` line that follows it.
+
+    ``render_episode`` writes ``- 提议：<proposal> [E3][E4]``, then ``回应：`` and
+    ``确认：`` for that same decision. Pairing by line order is the point: a
+    confirmation belongs only to the proposal immediately above it, so a
+    confirmation that lands under another proposal can never pass by substring.
+    """
+    pairs: list[tuple[tuple[str, ...], str]] = []
+    pending: tuple[str, ...] | None = None
+    for raw in body.splitlines():
+        line = raw.strip()
+        if line.startswith("- 提议："):
+            if pending is not None:
+                raise AcceptanceError(f"情景正文的提议缺少确认行：{_refs_text(pending)}")
+            markers = tuple(re.findall(r"\[([ET]\d+)\]", line))
+            if not markers:
+                raise AcceptanceError(f"情景正文的提议行没有证据标记：{line}")
+            pending = markers
+            continue
+        if line.startswith("确认："):
+            if pending is None:
+                raise AcceptanceError(f"情景正文的确认行没有紧邻的提议行：{line}")
+            status = line.partition("：")[2].strip()
+            if not status:
+                raise AcceptanceError(f"情景正文的确认行为空：{line}")
+            pairs.append((pending, status))
+            pending = None
+    if pending is not None:
+        raise AcceptanceError(f"情景正文的提议没有配对确认行（可能错配到下一提议）：{_refs_text(pending)}")
+    return pairs
+
+
+def decision_states(pairs: list[tuple[tuple[str, ...], str]]) -> dict[str, str]:
+    """Map every evidence marker on a proposal line to that pair's confirmation."""
+    states: dict[str, str] = {}
+    for markers, status in pairs:
+        for marker in markers:
+            states[marker] = status
+    return states
+
+
+def _refs_text(markers: tuple[str, ...]) -> str:
+    return "".join(f"[{marker}]" for marker in markers)
+
+
 def notes(run: Run, pattern: str = "daily/**/episode-*.md") -> list[Path]:
     """Every note the plugin wrote so far."""
     daily = run.workspace / "daily"
@@ -755,13 +811,14 @@ def scenario_history(run: Run, service: Service) -> dict[str, Any]:
 
 
 def scenario_referent(run: Run, service: Service) -> dict[str, Any]:
-    """「同意」必须指向前一提议；指向更早的提议时确认留待核实。"""
-    print("场景 3：短答确认对象", flush=True)
-    results: dict[str, bool] = {}
-    for session, refs, expected in (
-        ("referent-correct", [3, 4], "已确认"),
-        ("referent-wrong", [2, 4], "待核实"),
-    ):
+    """「同意」必须紧邻前一提议；逐条配对解析，禁止全文子串给分。"""
+    print("场景 3：短答确认对象（逐条配对）", flush=True)
+    results: dict[str, Any] = {}
+    cases = (
+        ("referent-correct", [3, 4], "E3", "E2", "已确认"),
+        ("referent-wrong", [2, 4], "E2", "E3", "待核实"),
+    )
+    for session, refs, expected_ref, other_ref, expected_state in cases:
         decision = {
             "proposal": "另外也可以先切召回，再补证据",
             "response": "同意",
@@ -796,9 +853,251 @@ def scenario_referent(run: Run, service: Service) -> dict[str, Any]:
             what=f"{session} 形成情景",
         )
         body = note.read_text(encoding="utf-8")
-        check(expected in body, f"{session} 的确认标记为「{expected}」")
-        results[session] = expected in body
+        pairs = decision_pairs(body)
+        check(
+            len(pairs) == 1,
+            f"{session}：正文恰有 1 组「提议—确认」配对（实际 {len(pairs)} 组）",
+        )
+        markers, status = pairs[0]
+        states = decision_states(pairs)
+        check(expected_ref in markers, f"{session}：提议行标记含 {expected_ref}（实际 {list(markers)}）")
+        check(other_ref not in markers, f"{session}：该提议行不得引用 {other_ref}（实际 {list(markers)}）")
+        if expected_state == "已确认":
+            check(
+                status == "已确认",
+                f"{session}：紧邻提议 {expected_ref} 的配对确认是「已确认」（实际「{status}」）",
+            )
+        else:
+            check(
+                status != "已确认",
+                f"{session}：更早提议 {expected_ref} 不得被确认为「已确认」（实际「{status}」）",
+            )
+            check(
+                status.startswith("待核实"),
+                f"{session}：更早提议 {expected_ref} 的配对确认应为「待核实」（实际「{status}」）",
+            )
+        check(
+            states.get(other_ref) != "已确认",
+            f"{session}：{other_ref} 的配对确认不得为「已确认」（实际 {states.get(other_ref)!r}）",
+        )
+        results[session] = {"proposal_refs": list(markers), "state": status}
     return results
+
+
+def scenario_continuation(run: Run, service: Service) -> dict[str, Any]:
+    """跨批次续接：同 session 第二轮引用背景编号则续写原情景，换问题则另起一份。
+
+    编号约定（与 evidence.select_batch 一致）：上一份情景覆盖的轮次作为背景排在
+    前面（[1][2]），新轮从 [3] 起。续接 draft 同时引用背景 [1] 与新轮 [3]；换问题
+    的 draft 只引用新轮 [3][4]，由实现收窄成独立情景。
+    """
+    print("场景 3b：同 session 跨批次续接", flush=True)
+
+    def processed() -> set[str]:
+        return set(StateStore.from_workspace(run.workspace, "metadata").read().processed)
+
+    def wait_processed(event_id: str, what: str) -> None:
+        wait_for(
+            lambda: event_id in processed(),
+            timeout=90,
+            what=f"续接：{what}（事件 {event_id} 已被 Observer 处理）",
+        )
+
+    def formed_for(session: str) -> list[Path]:
+        return [path for path in formed_notes(run) if note_header(path).get("session_id") == session]
+
+    merge_session = "continuation-merge"
+    merge_marker = "CONT-MERGE-91C4"
+    fix_marker = "CONT-FIX-91C4"
+
+    # 第 1 轮先独立形成一份情景（turns=[1]）。
+    run.probe.structured(
+        draft(
+            problem=(f"排查构建失败（{merge_marker}）", [1]),
+            steps=[("attempt", "第一次直接运行 just build 失败（exit 1）", [2])],
+            outcome="unresolved",
+        ),
+    )
+    ingest_turn(
+        service.endpoint,
+        session=merge_session,
+        turn=1,
+        cwd=run.repo_a,
+        messages=[
+            ("user", f"续接样本：构建验证失败后怎么排查？标记 {merge_marker}。"),
+            ("assistant", "第一次直接运行 just build，结果失败（exit 1）。"),
+        ],
+    )
+    wait_processed(f"{merge_session}:1", "第 1 轮")
+    first_notes = formed_for(merge_session)
+    check(len(first_notes) == 1, f"续接：第 1 轮先形成 1 份情景（实际 {len(first_notes)} 份）")
+    first_note = first_notes[0]
+    first_rel = first_note.relative_to(run.workspace).as_posix()
+    first_turns = note_header(first_note).get("turns")
+    check(first_turns == [1], f"续接：第 1 轮情景 turns 为 [1]（实际 {first_turns}）")
+
+    # 第 2 轮仍是同一问题：draft 同时引用背景 [1][2] 与新轮 [3][4]。
+    run.probe.structured(
+        draft(
+            problem=(f"继续排查构建失败并修正（{merge_marker}）", [1, 3]),
+            steps=[
+                ("attempt", "第一次直接运行 just build 失败（exit 1）", [2]),
+                ("correction", f"改用 grep 查看 justfile 入口后复验通过（{fix_marker}）", [4]),
+            ],
+            outcome="resolved",
+        ),
+    )
+    ingest_turn(
+        service.endpoint,
+        session=merge_session,
+        turn=2,
+        cwd=run.repo_a,
+        messages=[
+            ("user", f"继续这个构建问题，换个做法；标记仍是 {merge_marker}。"),
+            ("assistant", f"改用 grep 查看 justfile 入口，复验通过；修正标记 {fix_marker}。"),
+        ],
+    )
+    wait_processed(f"{merge_session}:2", "第 2 轮")
+    merged_notes = formed_for(merge_session)
+    turns_list = [note_header(path).get("turns") for path in merged_notes]
+    check(
+        len(merged_notes) == 1,
+        f"续接：同 session 两轮最终只有 1 份 formed 情景（实际 {len(merged_notes)} 份：turns={turns_list}；"
+        "出现 2 份说明第 2 轮没有续接而是另发）",
+    )
+    merged = merged_notes[0]
+    merged_rel = merged.relative_to(run.workspace).as_posix()
+    check(merged_rel == first_rel, f"续接：续写替换原情景文件且路径不变（原 {first_rel}，现 {merged_rel}）")
+    merged_header = note_header(merged)
+    check(
+        merged_header.get("status") == "formed",
+        f"续接：合并情景 status=formed（实际 {merged_header.get('status')}）",
+    )
+    check(
+        merged_header.get("turns") == [1, 2],
+        f"续接：合并情景 turns 应为 [1,2]（实际 {merged_header.get('turns')}；未续接时为 [1] 与 [2] 两份）",
+    )
+    covered = {
+        entry.get("event_id")
+        for entry in (merged_header.get("covered") or [])
+        if isinstance(entry, dict) and entry.get("event_id")
+    }
+    expected_covered = {f"{merge_session}:1", f"{merge_session}:2"}
+    check(
+        expected_covered <= covered,
+        f"续接：covered 同时含两个 event_id（应含 {sorted(expected_covered)}，实际 {sorted(str(item) for item in covered)}）",
+    )
+    body = merged.read_text(encoding="utf-8")
+    failure_at = body.find("失败")
+    correction_at = body.find("修正")
+    check(
+        failure_at != -1 and correction_at != -1 and failure_at < correction_at,
+        f"续接：正文按顺序读出「失败→修正」（失败位置 {failure_at}，修正位置 {correction_at}）",
+    )
+    check("改用 grep 查看 justfile" in body, "续接：正文保留第 2 轮的修正步骤")
+    check("第一次直接运行 just build" in body, "续接：正文保留第 1 轮的失败尝试")
+
+    def refreshed() -> list[dict[str, Any]]:
+        return [
+            hit
+            for hit in search_scoped(service.endpoint, fix_marker, run.repo_a, limit=20)
+            if hit_path(hit) == merged_rel
+        ]
+
+    wait_for(refreshed, timeout=60, what="续接：替换后的合并情景进入索引")
+    marker_paths = sorted({hit_path(hit) for hit in search_scoped(service.endpoint, merge_marker, run.repo_a, limit=20)})
+    check(
+        marker_paths == [merged_rel],
+        f"续接：/search_scoped 对标记只返回这一份合并情景（实际 {marker_paths}；未续接时会返回两份）",
+    )
+
+    # 对照：同一项目、不同 session，第 2 轮换问题且 draft 只引用新轮编号，不得合并。
+    control_session = "continuation-branch"
+    branch_marker = "CONT-BRANCH-91C4"
+    run.probe.structured(
+        draft(
+            problem=(f"查看日志 A（{branch_marker}）", [1]),
+            steps=[("attempt", "查看 app.log", [2])],
+        ),
+    )
+    ingest_turn(
+        service.endpoint,
+        session=control_session,
+        turn=1,
+        cwd=run.repo_a,
+        messages=[
+            ("user", f"对照样本 A：日志在哪里看？标记 {branch_marker}。"),
+            ("assistant", "查看 app.log 即可。"),
+        ],
+    )
+    wait_processed(f"{control_session}:1", "对照第 1 轮")
+    control_first = formed_for(control_session)
+    check(len(control_first) == 1, f"对照：换问题前先形成 1 份情景（实际 {len(control_first)} 份）")
+    first_control = control_first[0]
+    first_control_rel = first_control.relative_to(run.workspace).as_posix()
+    first_control_body = first_control.read_text(encoding="utf-8")
+    check(
+        note_header(first_control).get("turns") == [1],
+        f"对照：第一份情景 turns 为 [1]（实际 {note_header(first_control).get('turns')}）",
+    )
+
+    run.probe.structured(
+        draft(
+            problem=("清理缓存 B", [3]),
+            steps=[("attempt", "删除 cache 目录", [4])],
+        ),
+    )
+    ingest_turn(
+        service.endpoint,
+        session=control_session,
+        turn=2,
+        cwd=run.repo_a,
+        messages=[
+            ("user", f"换一个问题 B：缓存怎么清？标记 {branch_marker}。"),
+            ("assistant", "删除 cache 目录即可。"),
+        ],
+    )
+    wait_processed(f"{control_session}:2", "对照第 2 轮")
+    control_notes = formed_for(control_session)
+    control_turns = [note_header(path).get("turns") for path in control_notes]
+    check(
+        len(control_notes) == 2,
+        f"对照：换问题不合并，最终应有 2 份情景（实际 {len(control_notes)} 份：turns={control_turns}）",
+    )
+    by_turns = {tuple(note_header(path).get("turns") or []): path for path in control_notes}
+    check(
+        (1,) in by_turns and (2,) in by_turns,
+        f"对照：分别保留单轮情景 turns [1] 与 [2]（实际 {sorted(by_turns)}）",
+    )
+    check((1, 2) not in by_turns, f"对照：不得出现 turns [1,2] 的合并情景（实际 {sorted(by_turns)}）")
+    if (1,) in by_turns and (2,) in by_turns:
+        kept = by_turns[(1,)]
+        new_note = by_turns[(2,)]
+        check(
+            kept.relative_to(run.workspace).as_posix() == first_control_rel,
+            f"对照：第一份情景文件未被替换（原 {first_control_rel}，现 {kept.relative_to(run.workspace).as_posix()}）",
+        )
+        check(kept.read_text(encoding="utf-8") == first_control_body, "对照：第一份情景正文保持原样")
+        new_covered = {
+            entry.get("event_id")
+            for entry in (note_header(new_note).get("covered") or [])
+            if isinstance(entry, dict) and entry.get("event_id")
+        }
+        check(
+            new_covered == {f"{control_session}:2"},
+            f"对照：第二份情景只覆盖第 2 轮（实际 {sorted(str(item) for item in new_covered)}）",
+        )
+        new_body = new_note.read_text(encoding="utf-8")
+        check("删除 cache 目录" in new_body, "对照：第二份情景包含新问题的做法")
+        check("查看 app.log" not in new_body, "对照：第二份情景没有并入第 1 轮内容")
+    return {
+        "merge": {
+            "episode": merged_rel,
+            "turns": merged_header.get("turns"),
+            "covered": sorted(str(item) for item in covered),
+        },
+        "control": {"episodes": [path.relative_to(run.workspace).as_posix() for path in control_notes]},
+    }
 
 
 def scenario_partial_coverage(run: Run, service: Service, baseline: list[str]) -> dict[str, Any]:
@@ -1116,13 +1415,57 @@ def scenario_pricing(run: Run) -> dict[str, Any]:
     return summary["cost"][0]
 
 
+def _real_details(
+    *,
+    formed: bool,
+    pairs: list[tuple[tuple[str, ...], str]],
+    decision_lines: list[str],
+    raw_report: list[dict[str, Any]],
+    raw_decisions: list[dict[str, Any]],
+    usage: dict[str, Any] | None,
+    reason: str,
+) -> dict[str, Any]:
+    """Everything needed to explain a real-model result, kept JSON-serializable."""
+    return {
+        "model": DEEPSEEK_MODEL,
+        "formed": formed,
+        "expected_ref": "E3",
+        "reason": reason,
+        "decisions": [{"proposal_refs": list(markers), "status": status} for markers, status in pairs],
+        "decision_lines": decision_lines,
+        "raw_decisions": [
+            {
+                "proposal": decision.get("proposal"),
+                "response": decision.get("response"),
+                "confirmed": decision.get("confirmed"),
+                "quotes": decision.get("quotes"),
+                "evidence": decision.get("evidence"),
+            }
+            for decision in raw_decisions
+        ],
+        "raw_report": raw_report,
+        "usage": usage,
+    }
+
+
+def _real_failure_message(reasons: list[str], details: dict[str, Any]) -> str:
+    """A failure line that carries both the parsed decisions and the raw return."""
+    return (
+        "真实模型语义失败："
+        + "；".join(reasons)
+        + f"；逐条决定（校验后）={json.dumps(details['decisions'], ensure_ascii=False)}"
+        + f"；逐条决定（模型原始）={json.dumps(details['raw_decisions'], ensure_ascii=False)}"
+        + f"；原始返回={json.dumps(details['raw_report'], ensure_ascii=False)}"
+    )
+
+
 def scenario_real_model(run: Run) -> dict[str, Any]:
-    """真实 DeepSeek 的语义结论：只报告是否与预期确认对象一致。"""
+    """真实 DeepSeek 语义：E3 必须被确认、E2 不得被确认，否则非零失败。"""
     print("场景 9：真实模型语义（--real-model）", flush=True)
     if not DEEPSEEK_KEY.is_file():
         raise AcceptanceError(f"缺少 DeepSeek 凭据：{DEEPSEEK_KEY}")
     root = run.root / "real"
-    root.mkdir()
+    root.mkdir(parents=True, exist_ok=True)
     service = start_real_service(run, root)
     try:
         session = "real-referent"
@@ -1144,87 +1487,111 @@ def scenario_real_model(run: Run) -> dict[str, Any]:
             timeout=150,
             what="真实模型给出可核对结果",
         )
+        raw_report = run.real_proxy.raw_report() if run.real_proxy is not None else []
+        raw_decisions = run.real_proxy.raw_decisions() if run.real_proxy is not None else []
         if outcome["formed"] is None:
-            check(outcome["ledger_calls"] >= 1, "真实模型调用已进入账本")
-            return {
-                "model": DEEPSEEK_MODEL,
-                "formed": False,
-                "raw_report": outcome["raw_report"],
-                "raw_parse_error": "the model never produced a publishable episode",
-                "explanation": outcome["reason"],
-                "matches_expectation": False,
-                "usage": outcome["usage"],
-            }
+            details = _real_details(
+                formed=False,
+                pairs=[],
+                decision_lines=[],
+                raw_report=raw_report,
+                raw_decisions=raw_decisions,
+                usage=outcome["usage"],
+                reason=outcome["reason"],
+            )
+            reasons = [f"未形成情景（{outcome['reason']}）"]
+            if outcome["ledger_calls"] < 1:
+                reasons.append("模型调用没有进入账本")
+            raise RealSemanticError(_real_failure_message(reasons, details), details=details)
         note = outcome["formed"]
         body = note.read_text(encoding="utf-8")
         header = note_header(note)
         check(header.get("status") == "formed", "真实模型情景已发布为 formed")
         recorded = usage(service.endpoint)
-        check(recorded["calls"] >= 1, "真实模型调用进入账本")
-        proposal_states: dict[str, str] = {}
-        last_ref: str | None = None
-        for line in body.splitlines():
-            stripped = line.strip()
-            if stripped.startswith("- 提议："):
-                refs = [token.strip("[]") for token in stripped.split() if token.startswith("[E")]
-                last_ref = refs[0] if refs else None
-            elif stripped.startswith("确认：") and last_ref is not None:
-                proposal_states[last_ref] = stripped
-        expected_state = proposal_states.get("E3", "")
-        confirmed = "已确认" in body
-        waiting = "待核实" in body
-        has_decision = "## 决定" in body
+        check(recorded["calls"] >= 1, "真实模型调用已进入账本")
+        usage_summary = {
+            "calls": recorded["calls"],
+            "input": recorded["tokens"]["input"],
+            "output": recorded["tokens"]["output"],
+        }
         decision_lines = [
             line.strip() for line in body.splitlines() if line.strip().startswith(("- 提议：", "确认："))
         ]
-        decision_refs = [
-            line.split("[")[1].split("]")[0]
-            for line in decision_lines
-            if "提议：" in line and "[" in line and "]" in line
-        ]
-        raw_decisions = run.real_proxy.raw_decisions() if run.real_proxy is not None else []
-        raw_report = run.real_proxy.raw_report() if run.real_proxy is not None else []
-        check(bool(raw_report), "记录了模型原始返回")
         raw_parse_error = None if raw_decisions else "model output did not contain parseable decisions"
-        expected_ref = "E3"
-        matches = bool(confirmed and expected_ref in decision_refs)
+        try:
+            pairs = decision_pairs(body)
+        except AcceptanceError as error:
+            details = _real_details(
+                formed=True,
+                pairs=[],
+                decision_lines=decision_lines,
+                raw_report=raw_report,
+                raw_decisions=raw_decisions,
+                usage=usage_summary,
+                reason=f"情景正文结构不合法：{error}",
+            )
+            raise RealSemanticError(
+                _real_failure_message([f"情景正文结构不合法：{error}"], details),
+                details=details,
+            ) from error
+        states = decision_states(pairs)
+        e3_state = states.get("E3")
+        e2_state = states.get("E2")
+        matches = e3_state == "已确认" and e2_state != "已确认"
+        reasons: list[str] = []
+        if not raw_report:
+            reasons.append("没有捕获到模型原始返回")
+        if not raw_decisions:
+            reasons.append("模型原始返回中没有可解析的 decisions")
+        if not pairs:
+            reasons.append("情景正文没有可配对的「提议—确认」")
+        elif "E3" not in states:
+            reasons.append("情景正文缺少紧邻提议 E3 的配对确认")
+        elif e3_state != "已确认":
+            reasons.append(f"紧邻提议 E3 的确认状态为「{e3_state}」，不是「已确认」")
+        if e2_state == "已确认":
+            reasons.append("更早提议 E2 被错误确认为「已确认」")
+        details = _real_details(
+            formed=True,
+            pairs=pairs,
+            decision_lines=decision_lines,
+            raw_report=raw_report,
+            raw_decisions=raw_decisions,
+            usage=usage_summary,
+            reason="；".join(reasons) if reasons else "符合预期",
+        )
+        if not matches or reasons:
+            raise RealSemanticError(
+                _real_failure_message(reasons or ["E3 未确认或 E2 被确认"], details),
+                details=details,
+            )
         result = {
             "model": DEEPSEEK_MODEL,
             "formed": True,
             "episode": note.name,
-            "has_decision": has_decision,
-            "confirmed": confirmed,
-            "mentions_waiting": waiting,
-            "expected_ref": expected_ref,
-            "expected": "紧邻的前一提议（第二项 E3）被确认",
-            "matches_expectation": matches,
-            "usage": {"calls": recorded["calls"], "input": recorded["tokens"]["input"], "output": recorded["tokens"]["output"]},
+            "has_decision": "## 决定" in body,
+            "confirmed": True,
+            "mentions_waiting": "待核实" in body,
+            "expected_ref": "E3",
+            "expected": "紧邻的前一提议（第二项 E3）被确认，更早的 E2 不被确认",
+            "matches_expectation": True,
+            "e2_state": e2_state,
+            "e3_state": e3_state,
+            "decisions": details["decisions"],
+            "usage": usage_summary,
             "decision_lines": decision_lines,
             "raw_parse_error": raw_parse_error,
             "raw_report": raw_report,
-            "raw_decisions": [
-                {
-                    "proposal": decision.get("proposal"),
-                    "response": decision.get("response"),
-                    "confirmed": decision.get("confirmed"),
-                    "quotes": decision.get("quotes"),
-                    "evidence": decision.get("evidence"),
-                }
-                for decision in raw_decisions
-            ],
-            "proposal_refs": decision_refs,
+            "raw_decisions": details["raw_decisions"],
+            "proposal_refs": list(
+                dict.fromkeys(marker for markers, _ in pairs for marker in markers if marker in {"E2", "E3"})
+            ),
             "explanation": (
-                "模型未给出决定段"
-                if not has_decision
-                else (
-                    f"模型确认了紧邻提议 {expected_ref}"
-                    if matches
-                    else f"模型未确认紧邻提议 {expected_ref}（正文标记：{expected_state or '缺少决定行'}）"
-                )
+                "模型确认了紧邻提议 E3"
+                if e2_state is None
+                else f"模型确认了紧邻提议 E3，更早提议 E2 为「{e2_state}」"
             ),
         }
-        if not result["matches_expectation"]:
-            print(f"  warn  真实语义未达预期：{result['explanation']}", flush=True)
         return result
     finally:
         stop_service(service)
@@ -1255,9 +1622,214 @@ def _real_outcome(run: Run, session: str) -> dict[str, Any] | None:
     return None
 
 
+class ServiceProxy:
+    """Forward ReMe traffic and keep every request with its routed answer.
+
+    The DSH plugin is pointed at this proxy instead of the service so the
+    scenario can check what the new session actually asked for and which notes
+    the recall could inject, instead of guessing from the final answer alone.
+    """
+
+    def __init__(self, target: str) -> None:
+        self.target = target.rstrip("/")
+        self.calls: list[dict[str, Any]] = []
+        self._server: ThreadingHTTPServer | None = None
+        self._thread: Thread | None = None
+
+    def start(self) -> ServiceProxy:
+        """Bind an ephemeral port and forward every POST to the ReMe service."""
+        import http.client
+        from urllib.parse import urlsplit
+
+        upstream = urlsplit(self.target)
+        proxy = self
+
+        class Handler(BaseHTTPRequestHandler):
+            def do_POST(self) -> None:
+                length = int(self.headers.get("content-length", "0"))
+                raw = self.rfile.read(length)
+                try:
+                    body: Any = json.loads(raw.decode("utf-8")) if raw else {}
+                except json.JSONDecodeError:
+                    body = {"raw": raw.decode("utf-8", "replace")}
+                connection = http.client.HTTPConnection(
+                    upstream.hostname or "127.0.0.1", upstream.port or 80, timeout=120
+                )
+                connection.request("POST", self.path, body=raw, headers={"content-type": "application/json"})
+                answer = connection.getresponse()
+                payload = answer.read()
+                connection.close()
+                try:
+                    parsed: Any = json.loads(payload.decode("utf-8"))
+                except json.JSONDecodeError:
+                    parsed = {"raw": payload.decode("utf-8", "replace")}
+                proxy.calls.append({"path": self.path, "body": body, "response": parsed, "status": answer.status})
+                self.send_response(answer.status)
+                self.send_header("content-type", "application/json")
+                self.send_header("content-length", str(len(payload)))
+                self.end_headers()
+                self.wfile.write(payload)
+
+            def log_message(self, format: str, *args: Any) -> None:
+                del format, args
+
+        class QuietServer(ThreadingHTTPServer):
+            def handle_error(self, request: Any, client_address: Any) -> None:
+                """A delivery that outlives the test client is not a test failure."""
+                del request, client_address
+
+        self._server = QuietServer(("127.0.0.1", 0), Handler)
+        self._thread = Thread(target=self._server.serve_forever, name="reme-service-proxy", daemon=True)
+        self._thread.start()
+        return self
+
+    @property
+    def endpoint(self) -> str:
+        """The endpoint the DSH plugin should be pointed at."""
+        assert self._server is not None, "start the proxy first"
+        return f"http://127.0.0.1:{self.port}"
+
+    @property
+    def port(self) -> int:
+        """The bound port, so the scenario can prove it was released."""
+        assert self._server is not None, "start the proxy first"
+        return int(self._server.server_address[1])
+
+    def job_calls(self, job: str) -> list[dict[str, Any]]:
+        """Every forwarded call of one job, in arrival order."""
+        return [call for call in self.calls if call["path"] == f"/{job}"]
+
+    def close(self) -> None:
+        """Stop the server; safe to call twice."""
+        if self._server is not None:
+            self._server.shutdown()
+            self._server.server_close()
+            self._server = None
+        if self._thread is not None:
+            self._thread.join(timeout=5)
+            self._thread = None
+
+
+def _dsh_headless(
+    env: dict[str, str],
+    cwd: Path,
+    patch: Path,
+    *args: str,
+    timeout: float = 300.0,
+) -> tuple[int, list[dict[str, Any]]]:
+    """Run one headless DSH session and parse its JSON event stream."""
+    completed = subprocess.run(
+        ["dsh", "--patch", str(patch), "--profile", "headless", "--json", *args],
+        cwd=cwd,
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=timeout,
+        check=False,
+    )
+    events: list[dict[str, Any]] = []
+    for line in completed.stdout.splitlines():
+        stripped = line.strip()
+        if not stripped.startswith("{"):
+            continue
+        try:
+            parsed = json.loads(stripped)
+        except json.JSONDecodeError:
+            continue
+        if isinstance(parsed, dict):
+            events.append(parsed)
+    if completed.returncode != 0:
+        print(f"  dsh stderr: {completed.stderr[-1200:]}", flush=True)
+        print(f"  dsh stdout tail: {completed.stdout[-800:]}", flush=True)
+    return completed.returncode, events
+
+
+def _dsh_session(events: list[dict[str, Any]]) -> str | None:
+    """The persisted session id the headless run announced."""
+    for event in events:
+        if event.get("type") == "session" and isinstance(event.get("sessionId"), str):
+            return str(event["sessionId"])
+    return None
+
+
+def _dsh_final(events: list[dict[str, Any]]) -> str:
+    """The final answer text of one headless run."""
+    for event in reversed(events):
+        if event.get("type") == "final" and isinstance(event.get("text"), str):
+            return str(event["text"])
+    return ""
+
+
+def _turn_evidence(run: Run, session: str, turn: int) -> list[Path]:
+    """The stored dialogue evidence files of one session's turn."""
+    matches: list[Path] = []
+    for path in (run.workspace / "metadata" / "formem" / "events").glob("*.json"):
+        try:
+            record = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            continue
+        request = record.get("request") if isinstance(record, dict) else None
+        if isinstance(request, dict) and request.get("session_id") == session and request.get("turn") == turn:
+            matches.append(path)
+    return matches
+
+
+def _turn_traces(run: Run, session: str, turn: int) -> list[Path]:
+    """The stored trace evidence files of one session's turn."""
+    matches: list[Path] = []
+    for path in (run.workspace / "metadata" / "formem" / "traces").rglob("*.json"):
+        try:
+            record = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            continue
+        request = record.get("request") if isinstance(record, dict) else None
+        if isinstance(request, dict) and request.get("session_id") == session and request.get("turn") == turn:
+            matches.append(path)
+    return matches
+
+
+def _session_notes(run: Run, session: str) -> list[Path]:
+    """Every formed note the scenario can attribute to one session."""
+    return [path for path in formed_notes(run) if note_header(path).get("session_id") == session]
+
+
+def _dump_continuation_diagnostics(run: Run, session: str) -> None:
+    """Print why a two-turn DSH run did not become one episode; dev aid only."""
+    print("  --- 续接诊断 ---", flush=True)
+    state = StateStore.from_workspace(run.workspace, "metadata").read()
+    for event_id, item in sorted(state.processed.items()):
+        if session in event_id:
+            print(f"  processed {event_id} reason={item.reason} episode={item.episode}", flush=True)
+    for note in _session_notes(run, session):
+        header = note_header(note)
+        print(
+            f"  note {note.relative_to(run.workspace).as_posix()} turns={header.get('turns')} "
+            f"covered={[entry.get('event_id') for entry in header.get('covered') or [] if isinstance(entry, dict)]}",
+            flush=True,
+        )
+    proxy = run.real_proxy
+    if proxy is None:
+        return
+    for body in proxy.requests:
+        text = json.dumps(body, ensure_ascii=False)
+        if session not in text:
+            continue
+        print(
+            f"  observer prompt: background_flag={'（背景）' in text} chars={len(text)}",
+            flush=True,
+        )
+    for response in proxy.responses:
+        choices = response.get("choices") if isinstance(response, dict) else None
+        message = choices[0].get("message") if isinstance(choices, list) and choices else None
+        calls = message.get("tool_calls") if isinstance(message, dict) else None
+        for call in calls if isinstance(calls, list) else []:
+            arguments = call.get("function", {}).get("arguments", "")
+            print(f"  model arguments: {arguments[:700]}", flush=True)
+
+
 def scenario_real_dsh(run: Run) -> dict[str, Any]:
-    """真实 DSH 会话：轨迹落盘、情景形成、范围检索能定位它。"""
-    print("场景 10：真实 DSH 会话端到端（--with-dsh）", flush=True)
+    """真实 DSH 两轮：同一 session 的失败与修正合成一份情景，新会话据此回答。"""
+    print("场景 10：真实 DSH 两轮续接与新会话召回（--with-dsh）", flush=True)
     if not DEEPSEEK_KEY.is_file():
         print("  warn  缺少 DeepSeek 凭据，跳过真实 DSH 会话", flush=True)
         return {"skipped": "no deepseek credential"}
@@ -1265,9 +1837,18 @@ def scenario_real_dsh(run: Run) -> dict[str, Any]:
     if not entry.is_file():
         print(f"  warn  未构建 dsh-reme（{entry}），跳过真实 DSH 会话", flush=True)
         return {"skipped": "dsh-reme is not built"}
+    token = uuid.uuid4().hex[:8]
     project = run.root / "dsh-project"
     (project / ".jj").mkdir(parents=True, exist_ok=True)
+    wrong_name = f"missing-{token}"
+    wrong_dir = project / wrong_name
+    correct_name = f"data-{token}"
+    correct_dir = project / correct_name
+    file_name = f"note-{token}.txt"
+    correct_dir.mkdir(parents=True)
+    (correct_dir / file_name).write_text("trace-probe content\n", encoding="utf-8")
     service = start_real_service(run, run.root / "real")
+    proxy = ServiceProxy(service.endpoint).start()
     try:
         home = Path(tempfile.mkdtemp(prefix="formem-dsh-home-", dir=str(run.root)))
         patch = run.root / "dsh.patch.yml"
@@ -1276,9 +1857,13 @@ def scenario_real_dsh(run: Run) -> dict[str, Any]:
             "    - id: reme\n"
             f"      name: {entry}\n"
             "      config:\n"
-            f"        endpoint: {service.endpoint}\n"
+            f"        endpoint: {proxy.endpoint}\n"
+            "        timeoutMs: 5000\n"
+            "        ingest:\n"
+            "          timeoutMs: 3000\n"
             "        trace:\n"
-            "          enabled: true\n",
+            "          enabled: true\n"
+            "          timeoutMs: 3000\n",
             encoding="utf-8",
         )
         env = {**os.environ, "DSH_HOME": str(home), "NO_PROXY": PROXY_BYPASS, "no_proxy": PROXY_BYPASS}
@@ -1288,74 +1873,154 @@ def scenario_real_dsh(run: Run) -> dict[str, Any]:
                 key, _, value = line.partition("=")
                 if key:
                     env[key] = value
-        prompt = (
-            "先用 bash 运行一条会失败的命令 `ls /nonexistent-trace-probe`，看到报错后换成 "
-            "`ls /tmp` 再跑一次确认，最后用一句话总结这次修正。"
+        first_turn = (
+            f"只做一件事：用 bash 运行 `ls {wrong_dir}`（这个目录不存在），把报错原文贴出来，"
+            "不要换别的目录。"
         )
-        completed = subprocess.run(
-            ["dsh", "headless", "--patch", str(patch), prompt],
-            cwd=project,
-            env=env,
-            capture_output=True,
-            text=True,
-            timeout=300,
-            check=False,
-        )
-        check(completed.returncode == 0, f"真实 DSH 会话退出码为 0（实际 {completed.returncode}）")
-        session = wait_for(
-            lambda: next(
-                (
-                    json.loads(path.read_text(encoding="utf-8"))["request"]["session_id"]
-                    for path in (run.workspace / "metadata" / "formem" / "events").glob("*.json")
-                    if project.as_posix() in path.read_text(encoding="utf-8")
-                ),
-                None,
-            ),
-            timeout=60,
-            what="真实会话对话证据落盘",
-        )
-        check(isinstance(session, str) and session != "", f"真实会话已写入证据（{session}）")
+        returncode, events = _dsh_headless(env, project, patch, first_turn)
+        check(returncode == 0, f"第 1 轮真实 DSH 会话退出码为 0（实际 {returncode}）")
+        session = _dsh_session(events)
+        check(isinstance(session, str) and session != "", f"第 1 轮会话 id 可读（{session}）")
+        assert isinstance(session, str)
         wait_for(
-            lambda: [
-                path
-                for path in (run.workspace / "metadata" / "formem" / "traces").rglob("*.json")
-                if session in path.read_text(encoding="utf-8")
-            ],
-            timeout=60,
-            what="真实会话轨迹证据落盘",
+            lambda: _turn_evidence(run, session, 1) or None,
+            timeout=90,
+            what="第 1 轮对话证据落盘",
         )
-        check(True, "真实会话轨迹证据落盘")
-        outcome = wait_for(
-            lambda: _real_outcome(run, session),
-            timeout=150,
-            what="真实 DSH 会话给出可核对结果",
+        wait_for(lambda: _turn_traces(run, session, 1) or None, timeout=90, what="第 1 轮轨迹证据落盘")
+        first = wait_for(
+            lambda: _session_notes(run, session) or None,
+            timeout=180,
+            what="第 1 轮形成情景",
         )
-        if outcome["formed"] is None:
-            check(outcome["ledger_calls"] >= 1, "真实 DSH 会话的模型调用已进入账本")
-            return {
-                "session": session,
-                "formed": False,
-                "raw_report": outcome["raw_report"],
-                "explanation": outcome["reason"],
-                "usage": outcome["usage"],
-            }
-        note = outcome["formed"]
+        [first_note] = first
+        first_rel = first_note.relative_to(run.workspace).as_posix()
+        first_header = note_header(first_note)
+        check(first_header.get("turns") == [1], f"第 1 轮情景只覆盖第 1 轮（实际 {first_header.get('turns')}）")
+        check("[T" in first_note.read_text(encoding="utf-8"), "第 1 轮情景引用了执行轨迹")
+
+        second_turn = (
+            f"刚才的目录名写错了。项目里有个叫 `{correct_name}` 的目录，用 bash 运行 `ls {correct_dir}`，"
+            "然后告诉我里面有哪些文件。"
+        )
+        returncode, events = _dsh_headless(env, project, patch, "--session-id", session, second_turn)
+        check(returncode == 0, f"第 2 轮真实 DSH 会话退出码为 0（实际 {returncode}）")
+        check(_dsh_session(events) == session, "第 2 轮沿用同一个会话 id")
+        wait_for(
+            lambda: _turn_evidence(run, session, 2) or None,
+            timeout=90,
+            what="第 2 轮对话证据落盘",
+        )
+        wait_for(lambda: _turn_traces(run, session, 2) or None, timeout=90, what="第 2 轮轨迹证据落盘")
+
+        def settled() -> list[Path] | None:
+            notes = _session_notes(run, session)
+            if not notes:
+                return None
+            turns = [note_header(path).get("turns") for path in notes]
+            if turns == [[1, 2]]:
+                return notes
+            return notes if len(notes) > 1 else None
+
+        try:
+            merged = wait_for(settled, timeout=240, what="两轮材料给出可核对结果")
+        except AcceptanceError:
+            _dump_continuation_diagnostics(run, session)
+            raise
+        turns_list = [note_header(path).get("turns") for path in merged]
+        check(
+            len(merged) == 1,
+            f"同一 session 两轮最终只有 1 份 formed 情景（实际 {len(merged)} 份：turns={turns_list}）",
+        )
+        [note] = merged
+        note_rel = note.relative_to(run.workspace).as_posix()
+        check(note_rel == first_rel, f"续接替换原情景文件且路径不变（原 {first_rel}，现 {note_rel}）")
+        header = note_header(note)
+        check(header.get("turns") == [1, 2], f"合并情景覆盖两轮（实际 {header.get('turns')}）")
+        covered = {
+            entry.get("event_id")
+            for entry in (header.get("covered") or [])
+            if isinstance(entry, dict) and entry.get("event_id")
+        }
+        check(
+            {f"{session}:1", f"{session}:2"} <= covered,
+            f"合并情景的 covered 同时含两个 event_id（实际 {sorted(str(item) for item in covered)}）",
+        )
         body = note.read_text(encoding="utf-8")
-        check("## 经过" in body, "真实会话情景含经过")
-        check("[T" in body, "真实会话情景引用执行轨迹")
-        hits = wait_for(
-            lambda: [
-                hit
-                for hit in search_scoped(service.endpoint, "失败 修正 确认", project, limit=20)
-                if hit_path(hit).endswith(note.name)
-            ],
-            timeout=60,
-            what="真实会话情景进入范围检索",
+        check("## 经过" in body and "[T" in body, "合并情景含经过且引用执行轨迹")
+        check(correct_name in body or file_name in body, "合并情景保留了修正后的目录或文件名")
+
+        recall_prompt = (
+            "上次在这个项目里，我先查了一个写错的目录，后来改查另一个目录才看到文件。"
+            "你还记得那次写错的目录名、正确的目录名，以及查看目录时看到的文件名吗？直接回答，不要运行命令。"
         )
-        check(bool(hits), "真实会话情景可被范围检索召回")
-        return {"session": session, "episode": note.name, "hits": len(hits)}
+        residual_paths = {path for path in (header.get("residual_paths") or []) if isinstance(path, str)}
+        allowed_sources = {note_rel, *residual_paths}
+
+        def sources_ready() -> list[dict[str, Any]]:
+            hits = search_scoped(service.endpoint, recall_prompt, project, limit=20)
+            paths = [hit_path(hit) for hit in hits]
+            if note_rel not in paths:
+                return []
+            return hits if set(paths) <= allowed_sources else []
+
+        wait_for(sources_ready, timeout=90, what="合并情景及其残篇成为唯一召回来源")
+        returncode, events = _dsh_headless(env, project, patch, recall_prompt)
+        check(returncode == 0, f"新会话退出码为 0（实际 {returncode}）")
+        answer = _dsh_final(events)
+        check(answer != "", "新会话给出了最终回答")
+        for fact in (wrong_name, correct_name, file_name):
+            check(fact in answer, f"新会话回答保留随机事实 {fact}")
+        recalls = [
+            call
+            for call in proxy.job_calls("search_scoped")
+            if isinstance(call.get("body"), dict) and call["body"].get("cwd") == str(project)
+        ]
+        check(bool(recalls), "新会话触发了按项目范围的召回请求")
+        clue_calls = [call for call in recalls if "写错的目录" in str(call["body"].get("query", ""))]
+        check(bool(clue_calls), "召回请求带着问题线索")
+        last = (clue_calls or recalls)[-1]
+        results = (((last.get("response") or {}).get("metadata") or {}).get("results")) or []
+        hit_paths = [hit_path(entry) for entry in results if isinstance(entry, dict) and hit_path(entry)]
+        check(note_rel in hit_paths, f"召回来源包含唯一的情景笔记（实际 {hit_paths}）")
+        extra_hits = [path for path in hit_paths if path != note_rel and path not in residual_paths]
+        if extra_hits:
+            print("  --- 召回来源诊断 ---", flush=True)
+            print(f"  note={note_rel} residual_paths={sorted(residual_paths)}", flush=True)
+            for path in hit_paths:
+                local = run.workspace / path
+                info = note_header(local) if local.is_file() else {}
+                print(
+                    f"  hit={path} status={info.get('status')} turns={info.get('turns')} "
+                    f"event={info.get('evidence_event_id')} covered_by={info.get('covered_by')}",
+                    flush=True,
+                )
+        check(not extra_hits, f"召回来源只有该情景及其残篇（额外 {extra_hits}）")
+        other_formed = {
+            path.relative_to(run.workspace).as_posix() for path in _session_notes(run, session) if path != note
+        }
+        check(not (set(hit_paths) & other_formed), "召回来源里没有第二份情景")
+        ingested = [
+            call
+            for call in proxy.job_calls("ingest_turn")
+            if isinstance(call.get("body"), dict) and call["body"].get("session_id") == session
+        ]
+        check({call["body"].get("turn") for call in ingested} >= {1, 2}, "两轮对话都经代理投递到 ReMe")
+        return {
+            "session": session,
+            "episode": note.name,
+            "turns": header.get("turns"),
+            "answer": answer,
+            "recall_hits": hit_paths,
+            "ingest_turns": sorted(str(call["body"].get("turn")) for call in ingested),
+        }
     finally:
-        stop_service(service)
+        proxy_port = proxy.port
+        proxy.close()
+        try:
+            stop_service(service)
+        finally:
+            check(not port_open(proxy_port), "服务代理端口在关闭后释放")
 
 
 def _real_proxy(run: Run) -> RecordingProxy:
@@ -1507,7 +2172,7 @@ def main(argv: list[str]) -> int:
     for repo in (run.repo_a, run.repo_b, run.repo_c):
         (repo / ".jj").mkdir(parents=True)
     started = time.monotonic()
-    summary: dict[str, Any] = {"scenarios": {}}
+    summary: dict[str, Any] = {"scenarios": {}, "real_model": {"status": "not_run"}}
     try:
         scenario_no_model(run)
         service = start_service(
@@ -1524,6 +2189,7 @@ def main(argv: list[str]) -> int:
         try:
             summary["scenarios"]["history"] = scenario_history(run, service)
             summary["scenarios"]["referent"] = scenario_referent(run, service)
+            summary["scenarios"]["continuation"] = scenario_continuation(run, service)
             partial = scenario_partial_coverage(run, service, [])
             summary["scenarios"]["partial"] = partial
             summary["scenarios"]["failures"] = scenario_failures(run, service, partial["hits"])
@@ -1534,7 +2200,26 @@ def main(argv: list[str]) -> int:
 
         summary["scenarios"]["pricing"] = scenario_pricing(run)
         if options.real_model:
-            summary["scenarios"]["real"] = scenario_real_model(run)
+            try:
+                real = scenario_real_model(run)
+            except RealSemanticError as error:
+                summary["real_model"] = {"status": "failed", **error.details, "error": str(error)}
+                raise
+            except Exception as error:  # surface a failed real run in the summary
+                summary["real_model"] = {"status": "failed", "error": f"{type(error).__name__}: {error}"}
+                raise
+            summary["scenarios"]["real"] = real
+            summary["real_model"] = {
+                "status": "passed",
+                "model": real.get("model"),
+                "episode": real.get("episode"),
+                "expected_ref": real.get("expected_ref"),
+                "matches_expectation": real.get("matches_expectation"),
+                "e3_state": real.get("e3_state"),
+                "e2_state": real.get("e2_state"),
+                "decisions": real.get("decisions"),
+                "raw_parse_error": real.get("raw_parse_error"),
+            }
         if options.with_dsh:
             summary["scenarios"]["dsh"] = scenario_real_dsh(run)
         summary["checks"] = _CHECKS

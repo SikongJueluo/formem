@@ -546,18 +546,20 @@ def _decision(
     if len(kept) != len(quotes):
         rejected.append(f"decisions: dropped {len(quotes) - len(kept)} quote(s) missing from the cited evidence")
     quoted = _quote_covers(kept, response_fragment)
-    ambiguous = _short_answer(response_fragment) and not _immediately_preceded(batch, proposal_fragment, response_fragment)
-    if ambiguous:
+    short = _short_answer(response_fragment)
+    adjacent = _immediately_preceded(batch, proposal_fragment, response_fragment)
+    if short and not adjacent:
         rejected.append("decisions: short answer does not point at this proposal; confirmation left unverified")
     if not quoted:
         rejected.append("decisions: the response is not quoted from the evidence; confirmation left unverified")
-    result_confirmed: bool | None = confirmed
-    if ambiguous or not quoted:
-        result_confirmed = None
-    polarity = _fragment_polarity(response_fragment.text)
-    if result_confirmed is True and polarity is False:
-        rejected.append("decisions: the quoted response is a rejection; confirmation set to false")
-        result_confirmed = False
+    result_confirmed = _confirmation_state(
+        stated=confirmed,
+        short=short,
+        adjacent=adjacent,
+        quoted=quoted,
+        polarity=_fragment_polarity(response_fragment.text),
+        rejected=rejected,
+    )
     return Decision(
         proposal=proposal.strip(),
         response=response.strip(),
@@ -565,6 +567,42 @@ def _decision(
         confirmed=result_confirmed,
         quotes=kept,
     )
+
+
+def _confirmation_state(
+    *,
+    stated: bool,
+    short: bool,
+    adjacent: bool,
+    quoted: bool,
+    polarity: bool | None,
+    rejected: list[str],
+) -> bool | None:
+    """Settle confirmation from the evidence's shape and the user's own words.
+
+    A short answer can only name the proposal right before it: adjacency settles the
+    referent and the user's polarity settles agreement, even when the model's boolean
+    disagrees. A long reply keeps the model's reading unless the text is a rejection.
+    """
+    if not quoted or (short and not adjacent):
+        return None
+    if short:
+        if polarity is None:
+            rejected.append(
+                "decisions: the short answer is neither agreement nor rejection; confirmation left unverified"
+            )
+            return None
+        if polarity is True and not stated:
+            rejected.append(
+                "decisions: the short answer agrees with the preceding proposal; confirmation set to true"
+            )
+        elif polarity is False and stated:
+            rejected.append("decisions: the quoted response is a rejection; confirmation set to false")
+        return polarity
+    if stated and polarity is False:
+        rejected.append("decisions: the quoted response is a rejection; confirmation set to false")
+        return False
+    return stated
 
 
 def _inferences(raw: Any, batch: EvidenceBatch, rejected: list[str]) -> tuple[Inference, ...]:

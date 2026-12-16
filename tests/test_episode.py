@@ -71,12 +71,19 @@ def payload(**overrides: object) -> dict:
     return draft
 
 
-def decision(proposal_ref: int, response_ref: int, *, quotes: tuple[str, ...]) -> dict:
+def decision(
+    proposal_ref: int,
+    response_ref: int,
+    *,
+    quotes: tuple[str, ...],
+    confirmed: bool = True,
+    response: str = "同意",
+) -> dict:
     """One decision citing a proposal and the answer."""
     return {
         "proposal": "另外也可以先切召回，再补证据",
-        "response": "同意",
-        "confirmed": True,
+        "response": response,
+        "confirmed": confirmed,
         "quotes": list(quotes),
         "evidence": [proposal_ref, response_ref],
     }
@@ -117,12 +124,37 @@ def test_short_answer_pointing_at_the_immediately_preceding_proposal_is_confirme
 
 def test_short_answer_pointing_at_an_earlier_proposal_is_left_unverified() -> None:
     content = validate_episode(
-        payload(decisions=[decision(2, 4, quotes=("建议先保留证据，再切换召回", "同意"))]),
+        payload(decisions=[decision(2, 4, quotes=("建议先保留证据，再切换召回", "同意"), confirmed=True)]),
         make_batch(),
     )
 
     assert content.decisions[0].confirmed is None
     assert any("does not point at this proposal" in reason for reason in content.rejected)
+    rendered = render_episode(content, make_batch(), model="deepseek-v4-pro", usage_id="usage-1")
+    assert "待核实" in rendered
+
+
+def test_a_short_agreement_overrides_a_model_false_on_the_preceding_proposal() -> None:
+    content = validate_episode(
+        payload(decisions=[decision(3, 4, quotes=("另外也可以先切召回", "同意"), confirmed=False)]),
+        make_batch(),
+    )
+
+    assert content.decisions[0].confirmed is True
+    assert any("agrees with the preceding proposal" in reason for reason in content.rejected)
+    rendered = render_episode(content, make_batch(), model="deepseek-v4-pro", usage_id="usage-1")
+    assert "已确认" in rendered
+    assert "未获确认" not in rendered
+
+
+def test_a_short_agreement_without_its_quote_stays_unverified() -> None:
+    content = validate_episode(
+        payload(decisions=[decision(3, 4, quotes=("另外也可以先切召回",), confirmed=False)]),
+        make_batch(),
+    )
+
+    assert content.decisions[0].confirmed is None
+    assert any("not quoted from the evidence" in reason for reason in content.rejected)
 
 
 def test_confirmation_without_the_response_quoted_is_left_unverified() -> None:
@@ -290,3 +322,38 @@ def test_a_longer_rejection_is_never_published_as_confirmed() -> None:
 
     assert content.decisions[0].confirmed is False
     assert any("is a rejection" in reason for reason in content.rejected)
+
+
+def test_a_short_rejection_with_a_model_false_stays_unconfirmed() -> None:
+    content = validate_episode(
+        payload(decisions=[decision(2, 3, quotes=("建议先保留证据", "不行"), confirmed=False, response="不行")]),
+        _decision_batch("不行"),
+    )
+
+    assert content.decisions[0].confirmed is False
+    assert content.rejected == ()
+
+
+def test_a_neutral_short_answer_is_left_unverified() -> None:
+    content = validate_episode(
+        payload(
+            decisions=[decision(2, 3, quotes=("建议先保留证据", "为什么"), confirmed=True, response="为什么")],
+        ),
+        _decision_batch("为什么"),
+    )
+
+    assert content.decisions[0].confirmed is None
+    assert any("neither agreement nor rejection" in reason for reason in content.rejected)
+
+
+def test_a_long_reply_keeps_the_model_reading() -> None:
+    answer = "同意，按这个方案做吧"
+    content = validate_episode(
+        payload(
+            decisions=[decision(2, 3, quotes=("建议先保留证据", "同意"), confirmed=False, response=answer)],
+        ),
+        _decision_batch(answer),
+    )
+
+    assert content.decisions[0].confirmed is False
+    assert content.rejected == ()
